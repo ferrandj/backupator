@@ -1,0 +1,178 @@
+// @ts-check
+// The web interface against the real binary: key, job, backup, browse, restore, history, phone layout.
+const { test, expect } = require('@playwright/test');
+const { spawn } = require('child_process');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const crypto = require('crypto');
+
+const BIN = process.env.BACKUPATOR_BIN || path.join(__dirname, '..', 'target', 'debug', 'backupator');
+let nextPort = 18200 + (process.pid % 500) * 5;
+
+async function startApp(env = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bkp-e2e-'));
+  const port = nextPort++;
+  const proc = spawn(BIN, ['serve'], { env: { ...process.env, DATA_DIR: path.join(dir, 'data'), PORT: String(port), TZ: 'Europe/Paris', ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+  let log = '';
+  proc.stderr.on('data', (d) => { log += d; });
+  const base = `http://127.0.0.1:${port}`;
+  for (let i = 0; i < 100; i++) {
+    try { if ((await fetch(`${base}/healthz`)).ok) break; } catch { /* not yet */ }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  return { dir, base, proc, log: () => log };
+}
+
+function makeSource(dir) {
+  const src = path.join(dir, 'sources', 'photos');
+  fs.mkdirSync(path.join(src, '2025', 'été'), { recursive: true });
+  fs.writeFileSync(path.join(src, 'readme.txt'), 'bonjour');
+  fs.writeFileSync(path.join(src, '2025', 'été', 'plage.jpg'), crypto.randomBytes(2_500_000));
+  fs.writeFileSync(path.join(src, '2025', 'notes.txt'), 'notes '.repeat(10000));
+  return src;
+}
+
+function hashTree(root) {
+  const out = {};
+  const walk = (d) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) walk(p);
+      else out[path.relative(root, p)] = crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
+    }
+  };
+  walk(root);
+  return out;
+}
+
+test.describe('Backupator UI', () => {
+  let app;
+  test.afterEach(() => { if (app) app.proc.kill(); });
+
+  test('first backup and full restore from the browser', async ({ page }) => {
+    app = await startApp();
+    const errors = [];
+    page.on('pageerror', (e) => errors.push(String(e)));
+    page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+    const src = makeSource(app.dir);
+    await page.goto(app.base);
+    await expect(page.getByRole('heading', { name: 'Sauvegardes' })).toBeVisible();
+
+    // a key, downloaded
+    await page.click('#tabs button[data-tab=keys]');
+    await page.fill('input[placeholder^="Nom de la nouvelle clé"]', 'NAS maison');
+    await page.click('text=Créer une clé');
+    await expect(page.locator('dialog[open]')).toBeVisible();
+    const [dl] = await Promise.all([page.waitForEvent('download'), page.click('dialog button.primary')]);
+    const keyText = fs.readFileSync(await dl.path(), 'utf8');
+    expect(keyText).toContain('BEGIN BACKUPATOR KEY');
+    await expect(page.locator('#tab-keys').getByText('copie téléchargée')).toBeVisible();
+
+    // a job to a local folder
+    await page.click('#tabs button[data-tab=jobs]');
+    await page.click('text=+ Nouvelle sauvegarde');
+    const d = page.locator('dialog');
+    await d.locator('input[placeholder=Photos]').fill('Photos');
+    await d.locator('input[type=text]').nth(1).fill(src);
+    await d.locator('select').first().selectOption('local');
+    await d.locator('input[type=text]').nth(3).fill(path.join(app.dir, 'dest'));
+    await d.getByText('Tester la destination').click();
+    await expect(page.locator('#toast')).toContainText('Destination OK');
+    await d.locator('button.primary').click();
+    await expect(page.locator('#tab-jobs h3', { hasText: 'Photos' })).toBeVisible();
+    await expect(page.locator('#tab-jobs')).toContainText('tous les jours à 02:30');
+
+    await page.click('text=Sauvegarder maintenant');
+    await expect(page.locator('#tab-jobs .badge.success')).toBeVisible({ timeout: 30_000 });
+    await expect(page.locator('#tab-jobs')).toContainText('3 fichiers');
+
+    // restore everything, browsing into the snapshot first
+    await page.click('text=Restaurer…');
+    await page.locator('tr.clickable').first().click();
+    await page.click('text=📁 2025');
+    await expect(page.getByText('📄 notes.txt')).toBeVisible();
+    await page.click('text=racine');
+    const target = path.join(app.dir, 'restore', 'all');
+    await page.locator('#tab-restore input[type=text]').fill(target);
+    await page.click('#tab-restore button.primary');
+    await page.click('#tabs button[data-tab=history]');
+    await expect(page.locator('#tab-history td').filter({ hasText: 'Restauration' })).toBeVisible({ timeout: 30_000 });
+    await expect(page.locator('#tab-history .badge.success').first()).toBeVisible();
+    expect(hashTree(target)).toEqual(hashTree(src));
+
+    // only one folder
+    await page.click('#tabs button[data-tab=restore]');
+    await page.locator('tr.clickable').first().click();
+    await page.click('text=📁 2025');
+    await page.locator('.browser div', { hasText: 'été' }).locator('input[type=checkbox]').check();
+    const part = path.join(app.dir, 'restore', 'part');
+    await page.locator('#tab-restore input[type=text]').fill(part);
+    await page.click('#tab-restore button.primary');
+    await expect.poll(() => fs.existsSync(path.join(part, '2025', 'été', 'plage.jpg')), { timeout: 30_000 }).toBe(true);
+    expect(fs.existsSync(path.join(part, 'readme.txt'))).toBe(false);
+
+    expect(errors).toEqual([]);
+  });
+
+  test('importing a key elsewhere and restoring an existing backup', async ({ page }) => {
+    // NAS 1 makes a backup
+    const first = await startApp();
+    app = first;
+    const src = makeSource(first.dir);
+    const h = { 'X-Backupator': '1', 'Content-Type': 'application/json' };
+    const key = (await (await fetch(`${first.base}/api/keys`, { method: 'POST', headers: h, body: '{"name":"k"}' })).json()).key;
+    const text = (await (await fetch(`${first.base}/api/keys/${key.id}/export`, { method: 'POST', headers: h, body: '{"passphrase":"phrase secrète"}' })).json()).text;
+    const dest = path.join(first.dir, 'dest');
+    const job = (await (await fetch(`${first.base}/api/jobs`, { method: 'POST', headers: h, body: JSON.stringify({ name: 'Photos', source: src, key_id: key.id, destination: { type: 'local', path: dest } }) })).json()).job;
+    await fetch(`${first.base}/api/jobs/${job.id}/run`, { method: 'POST', headers: h });
+    await expect.poll(async () => (await (await fetch(`${first.base}/api/history`)).json()).runs.length, { timeout: 30_000 }).toBe(1);
+    first.proc.kill();
+
+    // NAS 2: import the protected key, point a job at the same destination, restore
+    app = await startApp();
+    await page.goto(app.base);
+    await page.click('#tabs button[data-tab=keys]');
+    await page.click('text=Importer une clé');
+    await page.locator('dialog textarea').fill(text);
+    await page.locator('dialog input[type=password]').fill('mauvaise');
+    await page.locator('dialog button.primary').click();
+    await expect(page.locator('#toast')).toContainText('wrong passphrase');
+    await page.locator('dialog input[type=password]').fill('phrase secrète');
+    await page.locator('dialog button.primary').click();
+    await expect(page.locator('#tab-keys h3', { hasText: 'k' })).toBeVisible();
+
+    const other = path.join(app.dir, 'empty-source');
+    fs.mkdirSync(other);
+    await page.click('#tabs button[data-tab=jobs]');
+    await page.click('text=+ Nouvelle sauvegarde');
+    const d = page.locator('dialog');
+    await d.locator('input[placeholder=Photos]').fill('Photos (ancien NAS)');
+    await d.locator('input[type=text]').nth(1).fill(other);
+    await d.locator('select').first().selectOption('local');
+    await d.locator('input[type=text]').nth(3).fill(dest);
+    await d.locator('select').nth(2).selectOption('manual');
+    await d.getByText('Tester la destination').click();
+    await expect(page.locator('#toast')).toContainText('contient déjà une sauvegarde');
+    await d.locator('button.primary').click();
+    await page.click('text=Restaurer…');
+    await page.locator('tr.clickable').first().click();
+    const target = path.join(app.dir, 'restored');
+    await page.locator('#tab-restore input[type=text]').fill(target);
+    await page.click('#tab-restore button.primary');
+    await expect.poll(() => fs.existsSync(target) && JSON.stringify(hashTree(target)) === JSON.stringify(hashTree(src)), { timeout: 30_000 }).toBe(true);
+  });
+
+  test('phone layout and password protection', async ({ browser }) => {
+    app = await startApp({ AUTH_USER: 'admin', AUTH_PASSWORD: 'pw' });
+    const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, httpCredentials: { username: 'admin', password: 'pw' } });
+    const page = await ctx.newPage();
+    await page.goto(app.base);
+    await expect(page.getByRole('heading', { name: 'Sauvegardes' })).toBeVisible();
+    const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
+    expect(overflow).toBe(false);
+    const anon = await fetch(`${app.base}/api/settings`);
+    expect(anon.status).toBe(401);
+    await ctx.close();
+  });
+});

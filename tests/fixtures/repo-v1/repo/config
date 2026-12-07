@@ -1,0 +1,8 @@
+{
+  "format": "backupator",
+  "version": 1,
+  "repo_id": "813bd0d258b90b0dd62e9f1a46632dea",
+  "key_id": "2d07d59e88bfaec74e45",
+  "created": "2026-12-07T00:26:43.735621626+00:00",
+  "encryption": "ML-KEM-1024 + X25519 hybrid KEM, XChaCha20-Poly1305, zstd, BLAKE3"
+}

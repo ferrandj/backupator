@@ -1,0 +1,11 @@
+{
+  "big": "dir",
+  "big/log.txt": "file 2500009 644 6f273a16b3b11f74f1242254a3d553b3f374f0cb7c23ba8da0d3627c74feb545",
+  "docs": "dir",
+  "docs/résumé.txt": "file 16 644 f1c4a2152b4c210caf692230441ada7e0e7621a6c20350c4e8ba0f6f04c55817",
+  "empty": "file 0 644 af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+  "empty-dir": "dir",
+  "link": "link readme.txt",
+  "random.bin": "file 20000 644 7b603828fe0885c33c4b56f404ccacfb405d1785b56423c0867a650fd434701b",
+  "readme.txt": "file 29 644 0d88a41271f36032757c6a1b7c55ff262f15e3d0fa24e27b02c6a634cb6a9181"
+}

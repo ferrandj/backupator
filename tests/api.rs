@@ -1,0 +1,360 @@
+//! The web app's HTTP API, end to end: keys, accounts, jobs, scheduled and manual runs, restore, security.
+
+mod common;
+
+use backupator::app::runner::Runner;
+use backupator::app::schedule;
+use backupator::app::server::{AppState, router};
+use backupator::app::store::Store;
+use chrono::{Local, TimeZone};
+use common::*;
+use serde_json::{Value, json};
+use std::path::Path;
+use std::sync::Arc;
+
+struct App {
+    base: String,
+    store: Arc<Store>,
+    runner: Arc<Runner>,
+    agent: ureq::Agent,
+}
+
+fn start(data: &Path, auth: Option<(&str, &str)>) -> App {
+    let store = Arc::new(Store::open(data).unwrap());
+    let runner = Runner::new(store.clone());
+    runner.start();
+    let state = AppState::new(store.clone(), runner.clone(), "test".into(), auth.map(|(u, p)| (u.to_string(), p.to_string())));
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        rt.block_on(async move {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            tx.send(l.local_addr().unwrap().port()).unwrap();
+            axum::serve(l, router(state)).await.unwrap();
+        });
+    });
+    let port = rx.recv().unwrap();
+    let agent = ureq::Agent::config_builder().http_status_as_error(false).build().new_agent();
+    App { base: format!("http://127.0.0.1:{port}"), store, runner, agent }
+}
+
+impl App {
+    fn call(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+        let url = format!("{}{path}", self.base);
+        let resp = match (method, body) {
+            ("GET", _) => self.agent.get(&url).call(),
+            ("DELETE", _) => self.agent.delete(&url).header("X-Backupator", "1").call(),
+            (m, b) => {
+                let req = if m == "POST" { self.agent.post(&url) } else { self.agent.put(&url) };
+                req.header("X-Backupator", "1").header("Content-Type", "application/json").send(b.unwrap_or(json!({})).to_string())
+            }
+        };
+        let mut r = resp.unwrap();
+        let status = r.status().as_u16();
+        let text = r.body_mut().read_to_string().unwrap_or_default();
+        (status, serde_json::from_str(&text).unwrap_or(Value::String(text)))
+    }
+    fn ok(&self, method: &str, path: &str, body: Option<Value>) -> Value {
+        let (s, v) = self.call(method, path, body);
+        assert_eq!(s, 200, "{method} {path}: {v}");
+        v
+    }
+    fn err(&self, method: &str, path: &str, body: Option<Value>) -> String {
+        let (s, v) = self.call(method, path, body);
+        assert_ne!(s, 200, "{method} {path} should fail: {v}");
+        v["error"].as_str().unwrap_or("").to_string()
+    }
+    fn last_run(&self) -> Value {
+        self.runner.wait_idle();
+        self.ok("GET", "/api/history", None)["runs"][0].clone()
+    }
+}
+
+#[test]
+fn web_assets_health_and_security_headers() {
+    let t = tempfile::tempdir().unwrap();
+    let app = start(&t.path().join("data"), None);
+    let mut r = app.agent.get(&format!("{}/", app.base)).call().unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let csp = r.headers().get("content-security-policy").unwrap().to_str().unwrap().to_string();
+    assert!(csp.contains("default-src 'self'"));
+    assert!(r.body_mut().read_to_string().unwrap().contains("Backupator"));
+    for p in ["/app.js", "/style.css", "/icon.svg", "/healthz"] {
+        assert_eq!(app.agent.get(&format!("{}{p}", app.base)).call().unwrap().status().as_u16(), 200, "{p}");
+    }
+    // writes without the custom header are refused (cross-site request protection)
+    let r = app.agent.post(&format!("{}/api/keys", app.base)).header("Content-Type", "application/json").send("{}").unwrap();
+    assert_eq!(r.status().as_u16(), 403);
+    assert!(app.store.get().keys.is_empty());
+}
+
+#[test]
+fn optional_password() {
+    let t = tempfile::tempdir().unwrap();
+    let app = start(&t.path().join("data"), Some(("admin", "s3cret")));
+    assert_eq!(app.call("GET", "/api/settings", None).0, 401);
+    assert_eq!(app.agent.get(&format!("{}/healthz", app.base)).call().unwrap().status().as_u16(), 200, "health check stays open");
+    use base64::Engine;
+    let good = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("admin:s3cret"));
+    let bad = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("admin:nope"));
+    let r = app.agent.get(&format!("{}/api/settings", app.base)).header("Authorization", &good).call().unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let r = app.agent.get(&format!("{}/api/settings", app.base)).header("Authorization", &bad).call().unwrap();
+    assert_eq!(r.status().as_u16(), 401);
+}
+
+#[test]
+fn keys_generate_export_import() {
+    let t = tempfile::tempdir().unwrap();
+    let app = start(&t.path().join("data"), None);
+    let k = app.ok("POST", "/api/keys", Some(json!({"name": "Maison"})))["key"].clone();
+    let id = k["id"].as_str().unwrap().to_string();
+    assert_eq!(k["exported"], false);
+    let plain = app.ok("POST", &format!("/api/keys/{id}/export"), Some(json!({})));
+    let text = plain["text"].as_str().unwrap().to_string();
+    assert!(text.contains("BEGIN BACKUPATOR KEY"));
+    assert!(plain["filename"].as_str().unwrap().ends_with(".txt"));
+    assert_eq!(app.ok("GET", "/api/settings", None)["keys"][0]["exported"], true);
+    let prot = app.ok("POST", &format!("/api/keys/{id}/export"), Some(json!({"passphrase": "pw"})))["text"].as_str().unwrap().to_string();
+    assert!(prot.contains("ENCRYPTED"));
+
+    // another NAS imports both forms
+    let t2 = tempfile::tempdir().unwrap();
+    let other = start(&t2.path().join("data"), None);
+    assert!(other.err("POST", "/api/keys/import", Some(json!({"text": prot.clone()}))).contains("passphrase"));
+    assert!(other.err("POST", "/api/keys/import", Some(json!({"text": prot.clone(), "passphrase": "bad"}))).contains("wrong passphrase"));
+    let imp = other.ok("POST", "/api/keys/import", Some(json!({"text": prot, "passphrase": "pw"})))["key"].clone();
+    assert_eq!(imp["id"], id);
+    assert_eq!(imp["name"], "Maison", "name taken from the key file");
+    other.ok("POST", "/api/keys/import", Some(json!({"text": text})));
+    assert_eq!(other.ok("GET", "/api/settings", None)["keys"].as_array().unwrap().len(), 1, "same key imported twice = one key");
+    assert!(other.err("POST", "/api/keys/import", Some(json!({"text": "garbage"}))).contains("not a Backupator key"));
+    app.ok("DELETE", &format!("/api/keys/{id}"), None);
+    assert!(app.store.get().keys.is_empty());
+}
+
+#[test]
+fn job_lifecycle_backup_restore_check_through_the_api() {
+    let t = tempfile::tempdir().unwrap();
+    let app = start(&t.path().join("data"), None);
+    let src = t.path().join("src");
+    edge_case_tree(&src, &mut Rng::new(31));
+    let key = app.ok("POST", "/api/keys", Some(json!({"name": "k"})))["key"]["id"].as_str().unwrap().to_string();
+    let dest = t.path().join("dest");
+    let job = json!({
+        "name": "Documents", "source": src, "key_id": key, "schedule": "30 2 * * *", "compression": 6,
+        "destination": {"type": "local", "path": dest}, "excludes": ["*.tmp", ""]
+    });
+    // validation errors are explained
+    let mut bad = job.clone();
+    bad["source"] = json!("/no/such/folder");
+    assert!(app.err("POST", "/api/jobs", Some(bad)).contains("does not exist"));
+    let mut bad = job.clone();
+    bad["schedule"] = json!("tous les jours");
+    assert!(app.err("POST", "/api/jobs", Some(bad)).contains("schedule"));
+    let id = app.ok("POST", "/api/jobs", Some(job.clone()))["job"]["id"].as_str().unwrap().to_string();
+    assert!(app.err("POST", "/api/jobs", Some(job.clone())).contains("name"), "duplicate names refused");
+    assert!(app.err("DELETE", &format!("/api/keys/{key}"), None).contains("used"), "a key in use cannot be deleted");
+
+    let s = app.ok("GET", "/api/settings", None);
+    assert!(s["jobs"][0]["next_run"].is_string());
+    assert!(!s["jobs"][0]["schedule_text"].as_str().unwrap().is_empty());
+
+    // destination test, then a backup
+    let tst = app.ok("POST", "/api/destinations/test", Some(json!({"destination": {"type": "local", "path": dest}})));
+    assert_eq!(tst["existing_backup"], false);
+    app.ok("POST", &format!("/api/jobs/{id}/run"), None);
+    let run = app.last_run();
+    assert_eq!(run["status"], "success", "{run}");
+    assert_eq!(run["kind"], "backup");
+    assert!(run["snapshot"].is_string());
+    let tst = app.ok("POST", "/api/destinations/test", Some(json!({"destination": {"type": "local", "path": dest}})));
+    assert_eq!(tst["existing_backup"], true);
+
+    // second run: incremental
+    app.ok("POST", &format!("/api/jobs/{id}/run"), None);
+    let run2 = app.last_run();
+    assert_eq!(run2["details"]["files_unchanged"], run2["details"]["files"]);
+
+    let snaps = app.ok("GET", &format!("/api/jobs/{id}/snapshots"), None)["snapshots"].as_array().unwrap().clone();
+    assert_eq!(snaps.len(), 2);
+    let name = snaps[0]["name"].as_str().unwrap().to_string();
+    // browse the snapshot
+    let root = app.ok("GET", &format!("/api/jobs/{id}/snapshots/{name}/ls"), None);
+    let names: Vec<&str> = root["entries"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
+    assert!(names.contains(&"docs") && names.contains(&"big") && names.contains(&"empty.txt"));
+    let docs = app.ok("GET", &format!("/api/jobs/{id}/snapshots/{name}/ls?path=docs"), None);
+    assert!(docs["entries"].as_array().unwrap().iter().any(|e| e["name"] == "readme.md"));
+
+    // restore all, then a part
+    let target = t.path().join("restore/all");
+    assert!(app.err("POST", &format!("/api/jobs/{id}/restore"), Some(json!({"snapshot": name, "target": "relative/path"}))).contains("absolute"));
+    assert!(app.err("POST", &format!("/api/jobs/{id}/restore"), Some(json!({"snapshot": name, "target": src}))).contains("overwrite"));
+    app.ok("POST", &format!("/api/jobs/{id}/restore"), Some(json!({"snapshot": name, "target": target})));
+    let r = app.last_run();
+    assert_eq!(r["status"], "success", "{r}");
+    assert_same_tree(&src, &target);
+    let part = t.path().join("restore/part");
+    app.ok("POST", &format!("/api/jobs/{id}/restore"), Some(json!({"snapshot": "latest", "target": part, "include": ["docs"]})));
+    assert_eq!(app.last_run()["status"], "success");
+    assert!(part.join("docs/readme.md").exists() && !part.join("big").exists());
+    // the same restore again: nothing to do, nothing downloaded
+    app.ok("POST", &format!("/api/jobs/{id}/restore"), Some(json!({"snapshot": name, "target": target})));
+    let r = app.last_run();
+    assert_eq!(r["status"], "success", "{r}");
+    assert_eq!(r["details"]["downloaded_bytes"], 0);
+    // a folder holding different files is refused with a clear message
+    std::fs::write(target.join("docs/readme.md"), b"changed").unwrap();
+    app.ok("POST", &format!("/api/jobs/{id}/restore"), Some(json!({"snapshot": name, "target": target})));
+    let r = app.last_run();
+    assert_eq!(r["status"], "failed");
+    assert!(r["message"].as_str().unwrap().contains("docs/readme.md"), "{r}");
+    assert_eq!(std::fs::read(target.join("docs/readme.md")).unwrap(), b"changed", "nothing replaced without overwrite");
+
+    // checks
+    app.ok("POST", &format!("/api/jobs/{id}/check"), Some(json!({"deep": true})));
+    let c = app.last_run();
+    assert_eq!(c["status"], "success", "{c}");
+
+    // edit, then delete the job: the backup itself stays at the destination
+    let mut edited = job.clone();
+    edited["name"] = json!("Docs");
+    edited["schedule"] = json!("");
+    app.ok("PUT", &format!("/api/jobs/{id}"), Some(edited));
+    assert_eq!(app.store.job(&id).unwrap().name, "Docs");
+    app.ok("DELETE", &format!("/api/jobs/{id}"), None);
+    assert!(app.store.get().jobs.is_empty());
+    assert!(dest.join("config").exists());
+}
+
+#[test]
+fn cancel_a_running_backup() {
+    let t = tempfile::tempdir().unwrap();
+    let app = start(&t.path().join("data"), None);
+    let src = t.path().join("src");
+    let mut rng = Rng::new(32);
+    for i in 0..40 {
+        write(&src, &format!("f{i}.bin"), &rng.bytes(1_000_000));
+    }
+    let key = app.ok("POST", "/api/keys", Some(json!({})))["key"]["id"].as_str().unwrap().to_string();
+    let id = app.ok(
+        "POST",
+        "/api/jobs",
+        Some(json!({"name": "big", "source": src, "key_id": key, "destination": {"type": "local", "path": t.path().join("dest")}})),
+    )["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let task = app.ok("POST", &format!("/api/jobs/{id}/run"), None)["task"].as_u64().unwrap();
+    assert!(app.err("POST", &format!("/api/jobs/{id}/run"), None).contains("already"), "no duplicate backup");
+    app.ok("POST", &format!("/api/tasks/{task}/cancel"), None);
+    let r = app.last_run();
+    assert!(r["status"] == "cancelled" || r["status"] == "success", "{r}");
+    // the next backup completes
+    app.ok("POST", &format!("/api/jobs/{id}/run"), None);
+    assert_eq!(app.last_run()["status"], "success");
+}
+
+#[test]
+fn scheduler_runs_due_jobs_once_and_catches_up_after_downtime() {
+    let t = tempfile::tempdir().unwrap();
+    let app = start(&t.path().join("data"), None);
+    let src = t.path().join("src");
+    write(&src, "a.txt", b"hello");
+    let key = app.ok("POST", "/api/keys", Some(json!({})))["key"]["id"].as_str().unwrap().to_string();
+    let id = app.ok(
+        "POST",
+        "/api/jobs",
+        Some(
+            json!({"name": "nightly", "source": src, "key_id": key, "schedule": "0 3 * * *", "destination": {"type": "local", "path": t.path().join("dest")}}),
+        ),
+    )["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let at = |d: u32, h: u32, m: u32| Local.with_ymd_and_hms(2026, 12, d, h, m, 0).unwrap();
+    // first look: only remembers "now"
+    schedule::tick(&app.store, &app.runner, at(7, 1, 0));
+    app.runner.wait_idle();
+    assert!(app.runner.history().is_empty());
+    schedule::tick(&app.store, &app.runner, at(7, 2, 59));
+    app.runner.wait_idle();
+    assert!(app.runner.history().is_empty());
+    schedule::tick(&app.store, &app.runner, at(7, 3, 0));
+    app.runner.wait_idle();
+    assert_eq!(app.runner.history().len(), 1);
+    assert_eq!(app.runner.history()[0].trigger, "schedule");
+    schedule::tick(&app.store, &app.runner, at(7, 3, 0));
+    schedule::tick(&app.store, &app.runner, at(7, 18, 0));
+    app.runner.wait_idle();
+    assert_eq!(app.runner.history().len(), 1, "once per occurrence");
+    // the NAS was off for three days: one catch-up run, not three
+    schedule::tick(&app.store, &app.runner, at(10, 21, 0));
+    app.runner.wait_idle();
+    assert_eq!(app.runner.history().len(), 2);
+    // a disabled job does not run
+    let mut j = app.store.job(&id).unwrap();
+    j.enabled = false;
+    app.store
+        .update(|s| {
+            s.jobs[0] = j;
+            Ok(())
+        })
+        .unwrap();
+    schedule::tick(&app.store, &app.runner, at(12, 4, 0));
+    app.runner.wait_idle();
+    assert_eq!(app.runner.history().len(), 2);
+    // the schedule state survives a restart
+    let saved: Value = serde_json::from_slice(&std::fs::read(t.path().join("data/schedule.json")).unwrap()).unwrap();
+    assert!(saved.get(&id).is_some());
+    // history survives a restart too
+    let again = Runner::new(app.store.clone());
+    assert_eq!(again.history().len(), 2);
+}
+
+#[test]
+fn pcloud_account_and_backup_through_the_api() {
+    let (fake, api) = fake_pcloud::start();
+    let t = tempfile::tempdir().unwrap();
+    let app = start(&t.path().join("data"), None);
+    assert!(app.err("POST", "/api/accounts/pcloud", Some(json!({"region": api, "username": fake_pcloud::USER, "password": "wrong"}))).contains("refused"));
+    let acc = app.ok("POST", "/api/accounts/pcloud", Some(json!({"region": api, "username": fake_pcloud::USER, "password": fake_pcloud::PASSWORD})));
+    assert_eq!(acc["account"]["email"], fake_pcloud::USER);
+    let acc_id = acc["account"]["id"].as_str().unwrap().to_string();
+    // the password is never stored, the token never shown
+    let saved = std::fs::read_to_string(t.path().join("data/settings.json")).unwrap();
+    assert!(!saved.contains(fake_pcloud::PASSWORD));
+    assert!(!app.ok("GET", "/api/settings", None).to_string().contains(fake_pcloud::TOKEN));
+
+    let src = t.path().join("src");
+    edge_case_tree(&src, &mut Rng::new(33));
+    let key = app.ok("POST", "/api/keys", Some(json!({})))["key"]["id"].as_str().unwrap().to_string();
+    let dest = json!({"type": "pcloud", "account_id": acc_id, "folder": "Backupator/NAS"});
+    app.ok("POST", "/api/destinations/test", Some(json!({"destination": dest})));
+    let id =
+        app.ok("POST", "/api/jobs", Some(json!({"name": "nas", "source": src, "key_id": key, "destination": dest})))["job"]["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        app.store.job(&id).unwrap().destination,
+        backupator::app::store::Destination::Pcloud { account_id: acc_id.clone(), folder: "/Backupator/NAS".into() }
+    );
+    assert!(app.err("DELETE", &format!("/api/accounts/{acc_id}"), None).contains("used"));
+    app.ok("POST", &format!("/api/jobs/{id}/run"), None);
+    assert_eq!(app.last_run()["status"], "success");
+    assert!(fake.files.lock().unwrap().keys().any(|k| k.starts_with("/Backupator/NAS/packs/")));
+    let target = t.path().join("restored");
+    app.ok("POST", &format!("/api/jobs/{id}/restore"), Some(json!({"snapshot": "latest", "target": target})));
+    assert_eq!(app.last_run()["status"], "success");
+    assert_same_tree(&src, &target);
+}
+
+#[test]
+fn browse_folders() {
+    let t = tempfile::tempdir().unwrap();
+    let app = start(&t.path().join("data"), None);
+    std::fs::create_dir_all(t.path().join("x/sub1")).unwrap();
+    std::fs::create_dir_all(t.path().join("x/sub2")).unwrap();
+    write(&t.path().join("x"), "file.txt", b"f");
+    let v = app.ok("GET", &format!("/api/browse?path={}", t.path().join("x").display()), None);
+    assert_eq!(v["dirs"], json!(["sub1", "sub2"]));
+    assert!(app.err("GET", "/api/browse?path=relative", None).contains("absolute"));
+}

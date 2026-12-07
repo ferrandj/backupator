@@ -1,0 +1,11 @@
+/target/
+/e2e/node_modules/
+/e2e/test-results/
+/e2e/playwright-report/
+# Runtime data and anything personal must never be committed.
+/data/
+*.key
+!tests/fixtures/**/key.txt
+.env
+.env.*
+.DS_Store

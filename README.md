@@ -1,0 +1,192 @@
+# Backupator
+
+Encrypted, incremental backups of your NAS folders to **pCloud**, with **post-quantum** encryption.
+You pick folders, a schedule and an encryption key in a small web app; every backup only sends what changed, everything
+leaves the NAS already encrypted, and a restore can be done **anywhere** (another NAS, a laptop, a fresh container) with
+nothing but the key file.
+
+It runs as a single small Docker container (one static Rust binary, about 9 MB compressed) and keeps its settings in
+one folder you mount from your NAS.
+
+- Image: `ghcr.io/ferrandj/backupator`. A new GitHub Release and image is published automatically for every change on
+  the default branch that passes all tests (see [Releases & CI](#releases--ci)).
+- Architectures: `linux/amd64` and `linux/arm64`.
+- Interface in French.
+
+## Quick start (NAS / any Docker host)
+
+1. Create the data folder, e.g. `/volume1/docker/backupator/data`.
+2. Take [`docker-compose.yml`](docker-compose.yml) from this repository (no secrets in it) and edit the `volumes:` lines:
+   mount each folder you want to back up **read-only** under `/sources/...`, and a folder for restores on `/restore`.
+   On a Synology NAS: *Container Manager → Project → Create* and paste it, or over SSH `docker compose up -d`.
+3. Open `http://<nas-address>:10458`, then:
+   1. **Clés** → *Créer une clé*, then **download it** (*Télécharger*) and keep it **off the NAS** (password manager,
+      USB stick in a drawer, printed). Without this file nobody, including you, can read the backups.
+   2. **pCloud** → add your account (e-mail + password, region EU or US). The password is not stored: pCloud returns an
+      access token, which is kept in `/data`. Accounts with two-factor authentication: paste an OAuth access token instead.
+   3. **Sauvegardes** → *Nouvelle sauvegarde*: a folder (`/sources/photo`), a pCloud folder (`/Backupator/Photos`),
+      the key, and a schedule (every day at 02:30, every week, every N hours, or any cron expression). Create as many
+      backups as you have folders; several can share a key and a pCloud account.
+   4. *Sauvegarder maintenant* for the first backup, or wait for the schedule.
+
+Update to the latest version:
+
+```sh
+docker compose pull && docker compose up -d
+```
+
+> **First pull from GHCR:** packages published by Actions start out private. Either make the package public once
+> (GitHub → your profile → *Packages* → `backupator` → *Package settings* → *Change visibility*), or
+> `docker login ghcr.io` on the NAS with a personal access token that has `read:packages`.
+
+The container runs as root **inside** the container by default: a backup must be able to read every file of the folders
+you mount, and a restore must be able to give files back their owner. Mount the sources `:ro` and the app cannot change
+them. To run as another user, set `PUID` / `PGID` (that user must be able to read the sources and write `/data`).
+Schedules are read in the container's `TZ` (set it, e.g. `Europe/Paris`).
+
+Optional password for the whole web app: `AUTH_USER` + `AUTH_PASSWORD` (otherwise keep it behind your VPN / reverse
+proxy; it can read everything you mounted).
+
+## Encryption
+
+Everything that leaves the NAS (file contents, file **names**, sizes, folder structure, dates) is encrypted. pCloud
+only sees opaque objects of a few MB with random-looking names, and one small `config` file that holds nothing secret
+(format version and the key's public fingerprint).
+
+| Piece | Choice | Why |
+| --- | --- | --- |
+| Key exchange | **Hybrid ML-KEM-1024 + X25519**, a fresh encapsulation for **every** object | ML-KEM (FIPS 203, Kyber) at its highest level (NIST category 5) resists quantum computers ("harvest now, decrypt later"); X25519 keeps the classical security if a flaw were ever found in the newer algorithm. An attacker must break **both**. |
+| Combiner | SHA3-256 over both shared secrets, the full object header and both public keys | The standard way to bind a hybrid KEM (as in X-Wing / TLS hybrid key exchange). |
+| Data encryption | **XChaCha20-Poly1305** (256-bit key, random 192-bit nonce) | Symmetric 256-bit encryption is already post-quantum (Grover only halves it to 128-bit). Authenticated: any modified bit is detected, never silently restored. Fast on NAS CPUs without AES instructions. |
+| Bound to the context | Object kind and label are part of the authenticated data | An object cannot be swapped for another one (a pack for an index, one snapshot for another) without detection. |
+| Compression | **zstd** before encryption (level 6 by default, 1–19 per backup), only kept when it actually shrinks the data | Best size: already-compressed photos and videos are stored as is, text and documents shrink a lot. |
+| Deduplication | Content-defined chunking (FastCDC, average 1 MB) with a **secret** seed; chunk ids are a **keyed** BLAKE3 hash | Moved, renamed or duplicated files are not sent twice, and the chunk boundaries and ids reveal nothing about the content to someone without the key. |
+| Grouping | Chunks are grouped into packs of about 16 MB | Few large objects: efficient on pCloud, and the per-object post-quantum overhead (1.6 KB) is negligible (about 0.01 %). |
+| Key file | A 512-bit secret; every key used above is derived from it with BLAKE3 | One small text file is all you need to keep. Optionally protected with a passphrase (Argon2id 64 MB, then XChaCha20-Poly1305). |
+| Transport | HTTPS with rustls, post-quantum key exchange (X25519MLKEM768) offered to pCloud | Defence in depth; the data is already encrypted end to end. |
+
+The format is versioned and frozen by a test: a repository written by v1 ([`tests/fixtures/repo-v1`](tests/fixtures/repo-v1))
+must be restored byte for byte by every future version.
+
+### Keep your key safe
+
+- The key **never leaves your NAS** unless you download it. Download it right after creating it (the app reminds you
+  until you do), and store a copy **off the NAS**: if the NAS dies, the key in `/data` dies with it.
+- Anyone who has the key file and access to your pCloud folder can read the backups. Protect the file with a passphrase
+  when you download it if it is stored somewhere shared.
+- There is no recovery: a lost key means the backups are unreadable, by design.
+
+## Incremental, deduplicated, resumable
+
+- **Incremental:** after the first backup, only new or modified files are read (a file whose size, modification time and
+  change time are unchanged is not even opened), and only chunks that are not yet at the destination are uploaded.
+  An unchanged folder costs a few KB per run.
+- **Every version is complete:** each backup is a full snapshot you can restore on its own; unchanged data is shared
+  between them. Nothing is ever deleted at the destination (there is no automatic pruning yet: see
+  [Limitations](#limitations)).
+- **Interrupted backup** (container stopped, NAS rebooted, network down): the next run picks up where it stopped, the
+  packs that were already uploaded are not sent again. A backup only becomes visible once it is complete.
+- **Interrupted restore:** start the same restore again and it continues where it stopped, even in the middle of a large
+  file. Files are written to a hidden `.name.bkp-part` file and only get their real name once **verified** against
+  their hash; what was already written is checked again on resume (a damaged part is redone, never trusted).
+  Restoring again into a folder that is already complete downloads nothing and changes nothing.
+
+## Restore
+
+**From the app:** *Restaurer* → choose the backup and the version, browse it, tick what you want (or everything),
+choose the target folder (e.g. `/restore/photos`), *Restaurer*. An existing folder is never overwritten unless you
+ask for it.
+
+**Anywhere else (new NAS, laptop, the NAS burned down):** you need Docker, the key file and your pCloud login.
+
+- With the app: start a new container, *Clés* → *Importer une clé*, add the pCloud account, create a backup pointing to
+  the same pCloud folder with that key, then *Restaurer*.
+- Without the app, one command:
+
+```sh
+docker run --rm -it \
+  -v "$PWD/backupator.key:/key.txt:ro" -v "$PWD/restored:/restore" \
+  -e PCLOUD_USERNAME='you@example.com' -e PCLOUD_PASSWORD='...' -e PCLOUD_REGION=eu \
+  ghcr.io/ferrandj/backupator:latest \
+  restore --key /key.txt --pcloud /Backupator/Photos --to /restore
+```
+
+Other commands: `snapshots` (list the versions), `restore --snapshot <name>` (an older version),
+`restore --include 2024/holidays` (only part of it), `check --deep` (download and verify everything), `keygen`,
+`backup`. Run with `--help` for details. A key protected with a passphrase reads it from `BACKUPATOR_KEY_PASSPHRASE`;
+`PCLOUD_TOKEN` can replace the username and password.
+
+## Check
+
+*Vérifier* on a backup confirms that every object it needs exists at the destination. *Vérification complète*
+downloads and decrypts everything and checks every chunk against its hash (slow, uses bandwidth: once in a while is
+enough).
+
+## Reliability guarantees
+
+Backup ↔ restore must be 100 % reliable; this is what the tests prove on every change:
+
+| Risk | Protection | Test |
+| --- | --- | --- |
+| Restore on another machine | Only the key file is needed; the local cache and settings are never required | `full_roundtrip_of_every_edge_case_restored_elsewhere`, container smoke test (CLI) |
+| Wrong key | Refused with a clear message, nothing is written | `wrong_key_cannot_restore` |
+| Backup interrupted at any point | Snapshot written last, objects immutable and content-addressed; the next run completes and every earlier version stays restorable | `interrupted_backup_resumes_without_uploading_again` |
+| Restore interrupted at any point | Journal + verified part files; resumes to an identical result, without downloading again what is done | `restore_interrupted_anywhere_resumes_to_an_identical_tree`, `resumed_restore_does_not_download_again_*`, container smoke test (process killed) |
+| Damaged part file / file deleted meanwhile | Re-verified on resume, redone | `big_file_restore_continues_inside_the_file_*`, `resume_restores_a_file_deleted_*` |
+| Data damaged at the destination or in transit | Authenticated encryption + hashes: detected, retried, reported, never restored silently | `corrupted_destination_*`, `damage_in_transit_*`, crypto bit-flip tests |
+| Lost local cache | Rebuilt from the destination | `interrupted_backup_with_local_cache_lost_still_correct` |
+| Files that change during the backup | Reported, picked up again next time | backup tests |
+| Unreadable file | Reported as a warning, the rest is saved | `unreadable_file_is_reported_not_fatal` |
+| Many versions with random changes | Every version restores exactly (contents, permissions, dates, symlinks, empty folders, odd names) | `randomized_history_every_snapshot_restores_exactly` |
+| Future versions | The v1 format is frozen by a fixture | `format_fixture` |
+
+### What is in `/data`
+
+```text
+settings.json     pCloud accounts (access tokens), backup jobs, key names    (0600)
+keys/<id>.key     the encryption keys                                        (0600)
+history.json      the last runs and their results
+schedule.json     when each schedule last ran (missed runs are caught up after downtime)
+cache/            local copy of the destinations' indexes (rebuilt automatically if lost)
+```
+
+Settings survive restarts, updates and re-creating the container. **The backups themselves do not depend on
+`/data`**: with the key file you can restore without it.
+
+## Releases & CI
+
+[`.github/workflows/docker.yml`](.github/workflows/docker.yml) runs on every push:
+
+1. **Rust:** `cargo fmt`, `clippy -D warnings`, and all the tests: cryptography (known answers, every bit flip,
+   truncation, wrong key, swapped objects), backup ↔ restore reliability (above), the pCloud client against a fake
+   pCloud server (login, uploads, downloads, errors, damaged transfers), the HTTP API, the scheduler.
+2. **End-to-end:** a real browser (Playwright) against the real binary: create a key, a backup, run it, browse a
+   version, restore it and compare.
+3. **Container smoke test** ([`scripts/container-smoke.sh`](scripts/container-smoke.sh)) on the real image: backup through
+   the API, no plaintext at the destination, settings survive restart and recreate, an unchanged folder uploads nothing,
+   restore through the API and through the CLI with only the key, a restore killed in the middle of a file resumes to an
+   identical result, deep check, wrong key and unwritable data folder are explained, optional password.
+4. **Image:** on the default branch, a new version (patch by default; put `[minor]` or `[major]` in the first line of
+   the commit message, or run the workflow manually), a multi-arch image on ghcr.io tagged `latest`, `X.Y.Z`, `X.Y`, `X`,
+   and a GitHub Release.
+
+Run the tests locally:
+
+```sh
+cargo test                                   # everything except the browser and container tests
+cd e2e && npm ci && npx playwright test      # needs `cargo build` first
+docker build -t backupator:test . && bash scripts/container-smoke.sh backupator:test
+```
+
+## Limitations
+
+- **No pruning yet:** every version is kept forever at the destination (deduplication keeps that cheap, but the space
+  is never reclaimed). Deleting old versions safely is the next feature.
+- **pCloud only** for now (plus a local / mounted folder as a destination, used by the tests and useful for a USB disk).
+- The pCloud client is tested against a fake server that follows pCloud's documented API; use *Tester la destination*
+  once after adding your account to check it against the real service.
+- One task runs at a time (backups, restores and checks queue up), to spare the NAS's CPU, disk and bandwidth.
+
+## License
+
+[MIT](LICENSE)

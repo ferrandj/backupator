@@ -1,0 +1,312 @@
+//! Everything the app keeps in its data folder (`/data`):
+//!
+//! ```text
+//! settings.json     pCloud accounts (tokens), backup jobs, key names      (0600)
+//! keys/<id>.key     key files                                             (0600)
+//! history.json      the last runs and their results
+//! schedule.json     when each schedule was last looked at (catch-up after downtime)
+//! cache/            local cache of the repositories' indexes (rebuilt automatically if lost)
+//! ```
+
+use crate::backend::local::{LocalBackend, write_atomic};
+use crate::backend::pcloud::{Credentials, PCloud, TokenKind};
+use crate::backend::{Backend, Retry};
+use crate::crypto::MasterKey;
+use crate::keyfile;
+use crate::repo::Repo;
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Account {
+    pub id: String,
+    pub name: String,
+    pub api: String,
+    pub token: String,
+    pub token_kind: TokenKind,
+    #[serde(default)]
+    pub email: String,
+    pub added: String,
+}
+
+impl Account {
+    pub fn creds(&self) -> Credentials {
+        Credentials { api: self.api.clone(), token: self.token.clone(), kind: self.token_kind.clone() }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct KeyMeta {
+    pub id: String,
+    pub name: String,
+    pub created: String,
+    /// Set once the key has been downloaded at least once (the UI nags until then).
+    #[serde(default)]
+    pub exported: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum Destination {
+    Pcloud { account_id: String, folder: String },
+    Local { path: String },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Job {
+    pub id: String,
+    pub name: String,
+    /// Folder to save, as seen inside the container.
+    pub source: String,
+    pub destination: Destination,
+    pub key_id: String,
+    /// Cron expression (minute hour day month weekday), empty = only on demand.
+    #[serde(default)]
+    pub schedule: String,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    #[serde(default = "default_compression")]
+    pub compression: i32,
+    #[serde(default)]
+    pub excludes: Vec<String>,
+}
+
+fn yes() -> bool {
+    true
+}
+fn default_compression() -> i32 {
+    6
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Settings {
+    #[serde(default)]
+    pub accounts: Vec<Account>,
+    #[serde(default)]
+    pub jobs: Vec<Job>,
+    #[serde(default)]
+    pub keys: Vec<KeyMeta>,
+}
+
+pub struct Store {
+    pub dir: PathBuf,
+    settings: Mutex<Settings>,
+}
+
+pub fn new_id() -> String {
+    hex::encode(crate::crypto::random_bytes::<6>())
+}
+
+fn write_private(path: &Path, data: &[u8]) -> Result<()> {
+    write_atomic(path, data)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+impl Store {
+    pub fn open(dir: &Path) -> Result<Self> {
+        // fail early and clearly when the data folder is not writable
+        let not_writable = |e: std::io::Error| {
+            anyhow!("the data folder {} is not writable ({e}): check the volume and its permissions (uid {})", dir.display(), unsafe { libc::geteuid() })
+        };
+        fs::create_dir_all(dir.join("keys")).map_err(not_writable)?;
+        let probe = dir.join(".write-test");
+        fs::write(&probe, b"ok").map_err(not_writable)?;
+        let _ = fs::remove_file(probe);
+        let path = dir.join("settings.json");
+        let settings = match fs::read(&path) {
+            Ok(raw) => serde_json::from_slice(&raw).with_context(|| format!("{} is damaged", path.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
+            Err(e) => return Err(e.into()),
+        };
+        Ok(Self { dir: dir.to_path_buf(), settings: Mutex::new(settings) })
+    }
+
+    pub fn get(&self) -> Settings {
+        self.settings.lock().unwrap().clone()
+    }
+
+    /// Change the settings and save them atomically; nothing changes if `f` fails.
+    pub fn update<T>(&self, f: impl FnOnce(&mut Settings) -> Result<T>) -> Result<T> {
+        let mut g = self.settings.lock().unwrap();
+        let mut copy = g.clone();
+        let out = f(&mut copy)?;
+        write_private(&self.dir.join("settings.json"), &serde_json::to_vec_pretty(&copy)?)?;
+        *g = copy;
+        Ok(out)
+    }
+
+    pub fn cache_dir(&self) -> PathBuf {
+        self.dir.join("cache")
+    }
+
+    // ----- keys
+
+    fn key_path(&self, id: &str) -> Result<PathBuf> {
+        ensure!(!id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()), "invalid key id");
+        Ok(self.dir.join("keys").join(format!("{id}.key")))
+    }
+
+    pub fn add_key(&self, key: &MasterKey, name: &str) -> Result<KeyMeta> {
+        let name = if name.trim().is_empty() { "Clé".to_string() } else { name.trim().to_string() };
+        let path = self.key_path(key.key_id())?;
+        self.update(|s| {
+            if let Some(k) = s.keys.iter().find(|k| k.id == key.key_id()) {
+                return Ok(k.clone());
+            }
+            write_private(&path, keyfile::export_plain(key, Some(&name)).as_bytes())?;
+            let m = KeyMeta { id: key.key_id().to_string(), name, created: chrono::Local::now().to_rfc3339(), exported: false };
+            s.keys.push(m.clone());
+            Ok(m)
+        })
+    }
+
+    pub fn load_key(&self, id: &str) -> Result<MasterKey> {
+        let text = fs::read_to_string(self.key_path(id)?).with_context(|| format!("key {id} is missing from the data folder"))?;
+        let k = keyfile::import(&text, None)?;
+        ensure!(k.key_id() == id, "key file {id} does not contain that key");
+        Ok(k)
+    }
+
+    pub fn delete_key(&self, id: &str) -> Result<()> {
+        self.update(|s| {
+            if let Some(j) = s.jobs.iter().find(|j| j.key_id == id) {
+                bail!("this key is used by the backup \"{}\"", j.name);
+            }
+            s.keys.retain(|k| k.id != id);
+            Ok(())
+        })?;
+        let _ = fs::remove_file(self.key_path(id)?);
+        Ok(())
+    }
+
+    // ----- repositories
+
+    pub fn backend(&self, dest: &Destination) -> Result<Arc<dyn Backend>> {
+        Ok(match dest {
+            Destination::Pcloud { account_id, folder } => {
+                let s = self.get();
+                let a = s.accounts.iter().find(|a| &a.id == account_id).ok_or_else(|| anyhow!("pCloud account not found"))?;
+                Arc::new(Retry::new(PCloud::new(a.creds(), folder)?))
+            }
+            Destination::Local { path } => {
+                ensure!(Path::new(path).is_absolute(), "the destination folder must be an absolute path");
+                Arc::new(Retry::new(LocalBackend::new(path)))
+            }
+        })
+    }
+
+    pub fn job(&self, id: &str) -> Result<Job> {
+        self.get().jobs.into_iter().find(|j| j.id == id).ok_or_else(|| anyhow!("backup job not found"))
+    }
+
+    /// Open the repository of a job (`create` = initialise an empty destination).
+    pub fn repo(&self, job: &Job, create: bool) -> Result<Repo> {
+        let backend = self.backend(&job.destination)?;
+        let key = self.load_key(&job.key_id)?;
+        let cache = self.cache_dir();
+        if create { Repo::open_or_init(backend, key, Some(&cache)) } else { Repo::open(backend, key, Some(&cache)) }
+    }
+
+    pub fn validate_job(&self, s: &Settings, j: &Job) -> Result<()> {
+        ensure!(!j.name.trim().is_empty(), "give the backup a name");
+        ensure!(!s.jobs.iter().any(|o| o.id != j.id && o.name.eq_ignore_ascii_case(j.name.trim())), "another backup already has that name");
+        ensure!(Path::new(&j.source).is_absolute(), "the folder to save must be an absolute path (e.g. /sources/photos)");
+        ensure!(Path::new(&j.source).is_dir(), "the folder {} does not exist in the container (is it mounted?)", j.source);
+        ensure!(s.keys.iter().any(|k| k.id == j.key_id), "choose an encryption key");
+        ensure!((0..=19).contains(&j.compression), "compression must be between 0 and 19");
+        if !j.schedule.trim().is_empty() {
+            crate::app::schedule::validate(&j.schedule)?;
+        }
+        match &j.destination {
+            Destination::Pcloud { account_id, folder } => {
+                ensure!(s.accounts.iter().any(|a| &a.id == account_id), "choose a pCloud account");
+                ensure!(!folder.trim().trim_matches('/').is_empty(), "choose a pCloud folder (e.g. /Backupator/Photos)");
+            }
+            Destination::Local { path } => {
+                ensure!(Path::new(path).is_absolute(), "the destination folder must be an absolute path");
+                let src = Path::new(&j.source);
+                ensure!(!Path::new(path).starts_with(src), "the destination cannot be inside the folder being saved");
+            }
+        }
+        for p in &j.excludes {
+            globset::Glob::new(p.trim()).with_context(|| format!("invalid exclusion {p:?}"))?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_persist_and_failed_updates_change_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::open(d.path()).unwrap();
+        let k = MasterKey::generate();
+        let m = s.add_key(&k, "Maison").unwrap();
+        assert_eq!(s.load_key(&m.id).unwrap().secret(), k.secret());
+        let mode = fs::metadata(d.path().join("keys").join(format!("{}.key", m.id))).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "key files must be private");
+        assert!(
+            s.update(|st| -> Result<()> {
+                st.keys.clear();
+                bail!("no")
+            })
+            .is_err()
+        );
+        assert_eq!(s.get().keys.len(), 1);
+        let again = Store::open(d.path()).unwrap();
+        assert_eq!(again.get().keys[0].name, "Maison");
+        assert!(s.load_key("zz").is_err());
+        assert!(s.load_key("../x").is_err());
+    }
+
+    #[test]
+    fn job_validation() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::open(&d.path().join("data")).unwrap();
+        let k = s.add_key(&MasterKey::generate(), "k").unwrap();
+        let src = d.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        let mut j = Job {
+            id: "1".into(),
+            name: "Photos".into(),
+            source: src.display().to_string(),
+            destination: Destination::Local { path: d.path().join("dest").display().to_string() },
+            key_id: k.id.clone(),
+            schedule: "0 3 * * *".into(),
+            enabled: true,
+            compression: 6,
+            excludes: vec!["*.tmp".into()],
+        };
+        let st = s.get();
+        s.validate_job(&st, &j).unwrap();
+        j.schedule = "every day".into();
+        assert!(s.validate_job(&st, &j).is_err());
+        j.schedule = String::new();
+        j.source = "/does/not/exist".into();
+        assert!(s.validate_job(&st, &j).is_err());
+        j.source = src.display().to_string();
+        j.destination = Destination::Local { path: src.join("inside").display().to_string() };
+        assert!(s.validate_job(&st, &j).is_err());
+        j.destination = Destination::Pcloud { account_id: "nope".into(), folder: "/B".into() };
+        assert!(s.validate_job(&st, &j).is_err());
+    }
+
+    #[test]
+    fn unwritable_data_folder_is_explained() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        fs::set_permissions(d.path(), fs::Permissions::from_mode(0o555)).unwrap();
+        let e = Store::open(d.path()).err().unwrap().to_string();
+        assert!(e.contains("not writable"), "{e}");
+    }
+}

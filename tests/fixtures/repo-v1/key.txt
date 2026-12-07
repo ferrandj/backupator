@@ -1,0 +1,6 @@
+-----BEGIN BACKUPATOR KEY-----
+Key-Id: 2d07d59e88bfaec74e45
+Name: fixture
+AWueJB5sgeRdGxpT1ylvNV1KzaiFL/42wFPpQBbVS2GP5oBr0jVSTSlnfbechQpb
+lhy6ZmhwqEU4XN78d78ajNjXdij4
+-----END BACKUPATOR KEY-----

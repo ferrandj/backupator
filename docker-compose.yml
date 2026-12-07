@@ -1,0 +1,48 @@
+# Backupator: encrypted (post-quantum) backups of NAS folders to pCloud. Ready to deploy, no secrets in this file.
+#
+# Synology (Container Manager): create the folder /volume1/docker/backupator/data first, then
+# Container Manager -> Project -> Create -> paste this file (or use "docker compose up -d" over SSH).
+# Then open http://<nas-address>:10458, create a key (and DOWNLOAD it, keep it off the NAS), add your pCloud
+# account and create one backup per folder.
+services:
+  backupator:
+    # The image is built and published by GitHub: there is NOTHING to build on the NAS (no "build:" line on purpose,
+    # it would make Compose look for a Dockerfile in this folder instead of pulling the image).
+    image: ghcr.io/ferrandj/backupator:latest
+    # :latest = newest release, :1 = only 1.x releases, :1.1.0 = pinned to one release.
+    # To update: docker compose pull && docker compose up -d   (or let Watchtower do it, see the label below)
+    container_name: backupator
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      # <port on the NAS>:<port in the container, keep 8080>  ->  http://<nas-address>:10458
+      - "10458:8080"
+    environment:
+      # Schedules ("every day at 02:30") are read in this time zone.
+      TZ: Europe/Paris
+    volumes:
+      # Settings, pCloud login token, encryption keys, history and a cache. Small. Back it up too, but remember:
+      # the key you downloaded from the app is what lets you restore ANYWHERE, even if this NAS is gone.
+      - /volume1/docker/backupator/data:/data
+      # The folders to back up, read-only (the app never needs to write to them). One line per folder;
+      # in the app the folder is then /sources/<name>.
+      - /volume1/photo:/sources/photo:ro
+      - /volume1/homes/me/Documents:/sources/documents:ro
+      # Where restores are written (choose it in the app, e.g. /restore/photo). Restoring in place is possible
+      # by mounting the original folder read-write somewhere instead.
+      - /volume1/restore:/restore
+    labels:
+      # Lets Watchtower (if you run it) update this container automatically when a new release is published.
+      - com.centurylinklabs.watchtower.enable=true
+
+    # --- Only if needed -------------------------------------------------------------------------
+    # The app runs as root INSIDE the container so that it can read every file of the backed-up folders and give
+    # restored files back their owner. To run it as another user instead, add to "environment:"
+    #   PUID: "1026"
+    #   PGID: "100"
+    # (that user must be able to read the sources and write to /data and /restore).
+    #
+    # Optional password for the whole app (otherwise protect it with your reverse proxy / VPN), add to "environment:"
+    #   AUTH_USER: "<choose-a-user>"
+    #   AUTH_PASSWORD: "<choose-a-password>"

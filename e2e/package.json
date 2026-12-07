@@ -1,0 +1,11 @@
+{
+  "name": "backupator-e2e",
+  "private": true,
+  "description": "Browser tests of the Backupator web interface against the real binary.",
+  "scripts": {
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.63.0"
+  }
+}

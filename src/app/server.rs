@@ -1,0 +1,580 @@
+//! HTTP API and web interface.
+
+use super::runner::{Runner, TaskKind};
+use super::schedule;
+use super::store::{Account, Destination, Job, Store, new_id};
+use crate::backend::pcloud::{self, API_EU, API_US, TokenKind};
+use crate::crypto::MasterKey;
+use crate::keyfile;
+use crate::repo::{EntryKind, Tree};
+use anyhow::{anyhow, bail, ensure};
+use axum::{
+    Json, Router,
+    extract::{Path as AxPath, Query, Request, State},
+    http::{HeaderValue, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{delete, get, post, put},
+};
+use base64::Engine;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+pub struct AppState {
+    pub store: Arc<Store>,
+    pub runner: Arc<Runner>,
+    pub version: String,
+    pub auth: Option<(String, String)>,
+    tree_cache: Mutex<Option<(String, Arc<Tree>)>>,
+}
+
+impl AppState {
+    pub fn new(store: Arc<Store>, runner: Arc<Runner>, version: String, auth: Option<(String, String)>) -> Arc<Self> {
+        Arc::new(Self { store, runner, version, auth, tree_cache: Mutex::new(None) })
+    }
+}
+
+type S = State<Arc<AppState>>;
+
+pub struct ApiError(anyhow::Error);
+
+impl<E: Into<anyhow::Error>> From<E> for ApiError {
+    fn from(e: E) -> Self {
+        Self(e.into())
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (StatusCode::BAD_REQUEST, Json(json!({ "error": format!("{:#}", self.0) }))).into_response()
+    }
+}
+
+type ApiResult = Result<Json<Value>, ApiError>;
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> anyhow::Result<T> + Send + 'static) -> Result<T, ApiError> {
+    tokio::task::spawn_blocking(f).await.map_err(|e| anyhow!("internal error: {e}"))?.map_err(ApiError)
+}
+
+const INDEX_HTML: &str = include_str!("../../web/index.html");
+const APP_JS: &str = include_str!("../../web/app.js");
+const STYLE_CSS: &str = include_str!("../../web/style.css");
+const ICON_SVG: &str = include_str!("../../web/icon.svg");
+
+fn asset(ct: &'static str, body: &'static str) -> Response {
+    ([(header::CONTENT_TYPE, ct), (header::CACHE_CONTROL, "no-cache")], body).into_response()
+}
+
+pub fn router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/", get(|| async { asset("text/html; charset=utf-8", INDEX_HTML) }))
+        .route("/app.js", get(|| async { asset("text/javascript; charset=utf-8", APP_JS) }))
+        .route("/style.css", get(|| async { asset("text/css; charset=utf-8", STYLE_CSS) }))
+        .route("/icon.svg", get(|| async { asset("image/svg+xml", ICON_SVG) }))
+        .route("/api/status", get(status))
+        .route("/api/settings", get(settings))
+        .route("/api/history", get(history))
+        .route("/api/browse", get(browse))
+        .route("/api/accounts/pcloud", post(add_pcloud))
+        .route("/api/accounts/{id}", delete(delete_account))
+        .route("/api/keys", post(generate_key))
+        .route("/api/keys/import", post(import_key))
+        .route("/api/keys/{id}/export", post(export_key))
+        .route("/api/keys/{id}", delete(delete_key))
+        .route("/api/jobs", post(create_job))
+        .route("/api/jobs/{id}", put(update_job).delete(delete_job))
+        .route("/api/jobs/{id}/run", post(run_job))
+        .route("/api/jobs/{id}/check", post(check_job))
+        .route("/api/jobs/{id}/restore", post(restore_job))
+        .route("/api/jobs/{id}/snapshots", get(snapshots))
+        .route("/api/jobs/{id}/snapshots/{name}/ls", get(ls))
+        .route("/api/destinations/test", post(test_destination))
+        .route("/api/tasks/{id}/cancel", post(cancel))
+        .layer(middleware::from_fn_with_state(state.clone(), guard))
+        .route("/healthz", get(|| async { "ok" }))
+        .with_state(state)
+}
+
+/// Optional password (Basic auth) and protection against cross-site requests; security headers.
+async fn guard(State(st): S, req: Request, next: Next) -> Response {
+    if let Some((u, p)) = &st.auth {
+        let expected = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{u}:{p}")));
+        let given = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or("");
+        if !constant_eq(given.as_bytes(), expected.as_bytes()) {
+            return (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Basic realm=\"Backupator\", charset=\"UTF-8\"")], "authentication required")
+                .into_response();
+        }
+    }
+    if req.method() != axum::http::Method::GET && req.headers().get("x-backupator").is_none() {
+        return (StatusCode::FORBIDDEN, Json(json!({"error": "missing X-Backupator header"}))).into_response();
+    }
+    let mut resp = next.run(req).await;
+    let h = resp.headers_mut();
+    h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    h.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    h.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    h.insert(
+        "content-security-policy",
+        HeaderValue::from_static("default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'"),
+    );
+    resp
+}
+
+fn constant_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+// ------------------------------------------------------------------------------------------------ views
+
+fn account_view(a: &Account) -> Value {
+    let region = if a.api == API_EU {
+        "eu"
+    } else if a.api == API_US {
+        "us"
+    } else {
+        "custom"
+    };
+    json!({ "id": a.id, "name": a.name, "email": a.email, "region": region, "added": a.added })
+}
+
+async fn status(State(st): S) -> ApiResult {
+    Ok(Json(json!({
+        "version": st.version,
+        "now": chrono::Local::now().to_rfc3339(),
+        "timezone": std::env::var("TZ").unwrap_or_else(|_| "UTC".into()),
+        "current": st.runner.current(),
+        "queue": st.runner.queue(),
+    })))
+}
+
+async fn settings(State(st): S) -> ApiResult {
+    let s = st.store.get();
+    let history = st.runner.history();
+    let now = chrono::Local::now();
+    let jobs: Vec<Value> = s
+        .jobs
+        .iter()
+        .map(|j| {
+            let last = history.iter().find(|r| r.job_id == j.id && r.kind == "backup");
+            let last_ok = history.iter().find(|r| r.job_id == j.id && r.kind == "backup" && (r.status == "success" || r.status == "warning"));
+            let next = if j.enabled && !j.schedule.trim().is_empty() { schedule::next_after(&j.schedule, &now).map(|d| d.to_rfc3339()) } else { None };
+            json!({
+                "job": j,
+                "schedule_text": if j.schedule.trim().is_empty() { String::new() } else { schedule::describe(&j.schedule) },
+                "next_run": next,
+                "last": last,
+                "last_success": last_ok.map(|r| r.finished.clone()),
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "accounts": s.accounts.iter().map(account_view).collect::<Vec<_>>(),
+        "keys": s.keys,
+        "jobs": jobs,
+    })))
+}
+
+async fn history(State(st): S) -> ApiResult {
+    Ok(Json(json!({ "runs": st.runner.history() })))
+}
+
+#[derive(Deserialize)]
+struct BrowseQ {
+    path: Option<String>,
+}
+
+/// Folders inside the container, to pick what to save and where to restore.
+async fn browse(Query(q): Query<BrowseQ>) -> ApiResult {
+    let path = q.path.filter(|p| !p.is_empty()).unwrap_or_else(|| "/".into());
+    let out = blocking(move || {
+        let p = Path::new(&path);
+        ensure!(p.is_absolute(), "absolute path expected");
+        let mut dirs = Vec::new();
+        for e in std::fs::read_dir(p)? {
+            let e = e?;
+            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                dirs.push(e.file_name().to_string_lossy().into_owned());
+            }
+        }
+        dirs.sort();
+        Ok(json!({ "path": p.display().to_string(), "parent": p.parent().map(|x| x.display().to_string()), "dirs": dirs }))
+    })
+    .await?;
+    Ok(Json(out))
+}
+
+// ------------------------------------------------------------------------------------------------ accounts
+
+#[derive(Deserialize)]
+struct PcloudLogin {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    region: String,
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    token: String,
+}
+
+async fn add_pcloud(State(st): S, Json(b): Json<PcloudLogin>) -> ApiResult {
+    let store = st.store.clone();
+    let v = blocking(move || {
+        let api = match b.region.as_str() {
+            "eu" => Some(API_EU.to_string()),
+            "us" => Some(API_US.to_string()),
+            "" | "auto" => None,
+            other if other.starts_with("http://127.0.0.1") || other.starts_with("http://localhost") || other.starts_with("https://") => Some(other.to_string()),
+            _ => bail!("unknown pCloud region"),
+        };
+        let creds = if !b.token.trim().is_empty() {
+            let api = api.ok_or_else(|| anyhow!("choose the region of the account (EU or US) to use a token"))?;
+            pcloud::Credentials { api, token: b.token.trim().to_string(), kind: TokenKind::Oauth }
+        } else {
+            ensure!(!b.username.trim().is_empty() && !b.password.is_empty(), "e-mail and password are required");
+            pcloud::login(api.as_deref(), b.username.trim(), &b.password)?
+        };
+        let (email, used, quota) = pcloud::account_info(&creds)?;
+        let a = Account {
+            id: new_id(),
+            name: if b.name.trim().is_empty() { email.clone() } else { b.name.trim().to_string() },
+            api: creds.api,
+            token: creds.token,
+            token_kind: creds.kind,
+            email,
+            added: chrono::Local::now().to_rfc3339(),
+        };
+        let view = account_view(&a);
+        store.update(|s| {
+            s.accounts.push(a);
+            Ok(())
+        })?;
+        Ok(json!({ "account": view, "used": used, "quota": quota }))
+    })
+    .await?;
+    Ok(Json(v))
+}
+
+async fn delete_account(State(st): S, AxPath(id): AxPath<String>) -> ApiResult {
+    st.store.update(|s| {
+        if let Some(j) = s.jobs.iter().find(|j| matches!(&j.destination, Destination::Pcloud { account_id, .. } if *account_id == id)) {
+            bail!("this account is used by the backup \"{}\"", j.name);
+        }
+        s.accounts.retain(|a| a.id != id);
+        Ok(())
+    })?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+// ------------------------------------------------------------------------------------------------ keys
+
+#[derive(Deserialize)]
+struct NameBody {
+    #[serde(default)]
+    name: String,
+}
+
+async fn generate_key(State(st): S, Json(b): Json<NameBody>) -> ApiResult {
+    let m = st.store.add_key(&MasterKey::generate(), &b.name)?;
+    Ok(Json(json!({ "key": m })))
+}
+
+#[derive(Deserialize)]
+struct ImportBody {
+    #[serde(default)]
+    name: String,
+    text: String,
+    #[serde(default)]
+    passphrase: String,
+}
+
+async fn import_key(State(st): S, Json(b): Json<ImportBody>) -> ApiResult {
+    let store = st.store.clone();
+    let m = blocking(move || {
+        let k = keyfile::import(&b.text, Some(&b.passphrase))?;
+        let name = if b.name.trim().is_empty() {
+            b.text.lines().find_map(|l| l.strip_prefix("Name:")).map(|n| n.trim().to_string()).unwrap_or_default()
+        } else {
+            b.name
+        };
+        let m = store.add_key(&k, &name)?;
+        // an imported key already exists somewhere else
+        store.update(|s| {
+            if let Some(x) = s.keys.iter_mut().find(|x| x.id == m.id) {
+                x.exported = true;
+            }
+            Ok(())
+        })?;
+        Ok(m)
+    })
+    .await?;
+    Ok(Json(json!({ "key": m })))
+}
+
+#[derive(Deserialize)]
+struct ExportBody {
+    #[serde(default)]
+    passphrase: String,
+}
+
+async fn export_key(State(st): S, AxPath(id): AxPath<String>, Json(b): Json<ExportBody>) -> ApiResult {
+    let store = st.store.clone();
+    let v = blocking(move || {
+        let k = store.load_key(&id)?;
+        let name = store.get().keys.iter().find(|m| m.id == id).map(|m| m.name.clone()).unwrap_or_default();
+        let text = if b.passphrase.is_empty() {
+            keyfile::export_plain(&k, Some(&name))
+        } else {
+            keyfile::export_encrypted(&k, Some(&name), &b.passphrase, keyfile::DEFAULT_KDF)?
+        };
+        store.update(|s| {
+            if let Some(m) = s.keys.iter_mut().find(|m| m.id == id) {
+                m.exported = true;
+            }
+            Ok(())
+        })?;
+        let safe: String = name.chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '-' }).collect();
+        Ok(json!({ "filename": format!("backupator-key-{safe}-{}.txt", &id[..8.min(id.len())]), "text": text }))
+    })
+    .await?;
+    Ok(Json(v))
+}
+
+async fn delete_key(State(st): S, AxPath(id): AxPath<String>) -> ApiResult {
+    st.store.delete_key(&id)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+// ------------------------------------------------------------------------------------------------ jobs
+
+#[derive(Deserialize)]
+struct JobBody {
+    name: String,
+    source: String,
+    destination: Destination,
+    key_id: String,
+    #[serde(default)]
+    schedule: String,
+    #[serde(default = "yes")]
+    enabled: bool,
+    #[serde(default = "six")]
+    compression: i32,
+    #[serde(default)]
+    excludes: Vec<String>,
+}
+fn yes() -> bool {
+    true
+}
+fn six() -> i32 {
+    6
+}
+
+impl JobBody {
+    fn into_job(self, id: String) -> Job {
+        let destination = match self.destination {
+            Destination::Pcloud { account_id, folder } => {
+                let f = folder.trim().trim_end_matches('/').to_string();
+                Destination::Pcloud { account_id, folder: if f.starts_with('/') { f } else { format!("/{f}") } }
+            }
+            d => d,
+        };
+        Job {
+            id,
+            name: self.name.trim().to_string(),
+            source: self.source.trim().to_string(),
+            destination,
+            key_id: self.key_id,
+            schedule: self.schedule.trim().to_string(),
+            enabled: self.enabled,
+            compression: self.compression,
+            excludes: self.excludes.into_iter().map(|e| e.trim().to_string()).filter(|e| !e.is_empty()).collect(),
+        }
+    }
+}
+
+async fn create_job(State(st): S, Json(b): Json<JobBody>) -> ApiResult {
+    let job = b.into_job(new_id());
+    let store = st.store.clone();
+    let j2 = job.clone();
+    store.update(|s| {
+        st.store.validate_job(s, &j2)?;
+        s.jobs.push(j2);
+        Ok(())
+    })?;
+    Ok(Json(json!({ "job": job })))
+}
+
+async fn update_job(State(st): S, AxPath(id): AxPath<String>, Json(b): Json<JobBody>) -> ApiResult {
+    let job = b.into_job(id.clone());
+    let j2 = job.clone();
+    st.store.update(|s| {
+        st.store.validate_job(s, &j2)?;
+        let slot = s.jobs.iter_mut().find(|j| j.id == id).ok_or_else(|| anyhow!("backup job not found"))?;
+        *slot = j2;
+        Ok(())
+    })?;
+    Ok(Json(json!({ "job": job })))
+}
+
+async fn delete_job(State(st): S, AxPath(id): AxPath<String>) -> ApiResult {
+    // only the job settings: the backups at the destination are never deleted from here
+    st.store.update(|s| {
+        s.jobs.retain(|j| j.id != id);
+        Ok(())
+    })?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn run_job(State(st): S, AxPath(id): AxPath<String>) -> ApiResult {
+    let task = st.runner.enqueue(&id, TaskKind::Backup, "manual")?;
+    Ok(Json(json!({ "task": task })))
+}
+
+#[derive(Deserialize)]
+struct CheckBody {
+    #[serde(default)]
+    deep: bool,
+}
+
+async fn check_job(State(st): S, AxPath(id): AxPath<String>, Json(b): Json<CheckBody>) -> ApiResult {
+    let task = st.runner.enqueue(&id, TaskKind::Check { deep: b.deep }, "manual")?;
+    Ok(Json(json!({ "task": task })))
+}
+
+#[derive(Deserialize)]
+struct RestoreBody {
+    snapshot: String,
+    target: String,
+    #[serde(default)]
+    include: Vec<String>,
+    #[serde(default)]
+    overwrite: bool,
+}
+
+async fn restore_job(State(st): S, AxPath(id): AxPath<String>, Json(b): Json<RestoreBody>) -> ApiResult {
+    let target = b.target.trim().to_string();
+    if !Path::new(&target).is_absolute() {
+        return Err(anyhow!("the restore folder must be an absolute path (e.g. /restore/photos)").into());
+    }
+    let job = st.store.job(&id)?;
+    if Path::new(&target) == Path::new(&job.source) && !b.overwrite {
+        return Err(anyhow!("restoring over the original folder replaces its files: tick \"overwrite\" to confirm").into());
+    }
+    let kind =
+        TaskKind::Restore { snapshot: b.snapshot, target, include: b.include.into_iter().filter(|s| !s.trim().is_empty()).collect(), overwrite: b.overwrite };
+    let task = st.runner.enqueue(&id, kind, "manual")?;
+    Ok(Json(json!({ "task": task })))
+}
+
+async fn snapshots(State(st): S, AxPath(id): AxPath<String>) -> ApiResult {
+    let store = st.store.clone();
+    let v = blocking(move || {
+        let job = store.job(&id)?;
+        let repo = match store.repo(&job, false) {
+            Ok(r) => r,
+            Err(e) if e.to_string().contains("no backup found") => return Ok(json!({ "snapshots": [] })),
+            Err(e) => return Err(e),
+        };
+        let mut list = repo.list_snapshots()?;
+        list.reverse();
+        Ok(json!({ "snapshots": list, "repo": repo.config, "where": repo.backend.describe() }))
+    })
+    .await?;
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct LsQ {
+    #[serde(default)]
+    path: String,
+}
+
+/// Content of one folder of a snapshot (to pick what to restore).
+async fn ls(State(st): S, AxPath((id, name)): AxPath<(String, String)>, Query(q): Query<LsQ>) -> ApiResult {
+    let st2 = st.clone();
+    let v = blocking(move || {
+        let cache_key = format!("{id}/{name}");
+        let cached = st2.tree_cache.lock().unwrap().as_ref().filter(|(k, _)| *k == cache_key).map(|(_, t)| t.clone());
+        let tree = match cached {
+            Some(t) => t,
+            None => {
+                let job = st2.store.job(&id)?;
+                let repo = st2.store.repo(&job, false)?;
+                let snap = repo.load_snapshot(&name)?;
+                let t = Arc::new(repo.load_tree(&snap)?);
+                *st2.tree_cache.lock().unwrap() = Some((cache_key, t.clone()));
+                t
+            }
+        };
+        let dir = q.path.trim_matches('/').as_bytes().to_vec();
+        let mut items = Vec::new();
+        let mut sizes: HashMap<Vec<u8>, (u64, u64)> = HashMap::new();
+        for e in &tree.entries {
+            let parent: &[u8] = match e.path.iter().rposition(|&c| c == b'/') {
+                Some(i) => &e.path[..i],
+                None => b"",
+            };
+            if parent == dir.as_slice() {
+                items.push(e);
+            }
+            // total size below each direct child folder
+            if e.kind == EntryKind::File && (dir.is_empty() || e.path.starts_with(&dir) && e.path.get(dir.len()) == Some(&b'/')) {
+                let rest = if dir.is_empty() { &e.path[..] } else { &e.path[dir.len() + 1..] };
+                if let Some(i) = rest.iter().position(|&c| c == b'/') {
+                    let s = sizes.entry(rest[..i].to_vec()).or_default();
+                    s.0 += 1;
+                    s.1 += e.size;
+                }
+            }
+        }
+        let list: Vec<Value> = items
+            .iter()
+            .map(|e| {
+                let name = &e.path[e.path.iter().rposition(|&c| c == b'/').map(|i| i + 1).unwrap_or(0)..];
+                let (files, bytes) = sizes.get(name).copied().unwrap_or((0, e.size));
+                json!({
+                    "name": String::from_utf8_lossy(name),
+                    "path": e.path_str(),
+                    "kind": e.kind,
+                    "size": bytes,
+                    "files": files,
+                    "mtime": e.mtime,
+                })
+            })
+            .collect();
+        Ok(json!({ "path": String::from_utf8_lossy(&dir), "entries": list }))
+    })
+    .await?;
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct TestDest {
+    destination: Destination,
+}
+
+async fn test_destination(State(st): S, Json(b): Json<TestDest>) -> ApiResult {
+    let store = st.store.clone();
+    let v = blocking(move || {
+        let backend = store.backend(&b.destination)?;
+        crate::backend::self_test(backend.as_ref())?;
+        let existing = backend.get("config").is_ok();
+        Ok(json!({ "ok": true, "where": backend.describe(), "existing_backup": existing }))
+    })
+    .await?;
+    Ok(Json(v))
+}
+
+async fn cancel(State(st): S, AxPath(id): AxPath<u64>) -> ApiResult {
+    Ok(Json(json!({ "cancelled": st.runner.cancel(id) })))
+}
+
+/// Used by tests: decode a JSON error body.
+pub fn error_message(body: &Value) -> Option<&str> {
+    body.get("error").and_then(Value::as_str)
+}
