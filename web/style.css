@@ -61,3 +61,12 @@ dialog form { padding: 20px; max-height: 88vh; overflow: auto; }
 .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 @media (max-width: 640px) { .grid2 { grid-template-columns: 1fr; } main { padding: 12px; } }
 details summary { cursor: pointer; color: var(--muted); }
+
+/* providers */
+.providers { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 12px; }
+.provider { display: flex; flex-direction: column; align-items: center; gap: 6px; text-align: center; padding: 18px 14px; background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); color: var(--text); cursor: pointer; font: inherit; }
+.provider:hover, .provider:focus-visible { border-color: var(--primary); box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 20%, transparent); }
+.provider-logo { width: 56px; height: 56px; }
+.provider-logo.small { width: 36px; height: 36px; }
+.provider-head { flex-wrap: nowrap; align-items: flex-start; }
+.provider-head .help { flex: 1; margin: 0; }

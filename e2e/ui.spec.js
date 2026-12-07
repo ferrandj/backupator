@@ -50,6 +50,22 @@ test.describe('Backupator UI', () => {
   let app;
   test.afterEach(() => { if (app) app.proc.kill(); });
 
+  test('providers tab: clicking the pCloud logo opens its connection form', async ({ page }) => {
+    app = await startApp();
+    await page.goto(app.base);
+    await page.getByRole('button', { name: 'Providers' }).click();
+    const tile = page.locator('.provider[data-provider="pcloud"]');
+    await expect(tile).toBeVisible();
+    // the logo is really served and drawn
+    expect(await tile.locator('img').evaluate((img) => img.complete && img.naturalWidth > 0)).toBe(true);
+    await tile.click();
+    const dialog = page.locator('#dialog');
+    await expect(dialog.getByRole('heading', { name: 'Connecter pCloud' })).toBeVisible();
+    await expect(dialog.getByPlaceholder('e-mail du compte pCloud')).toBeFocused();
+    await dialog.getByRole('button', { name: 'Annuler' }).click();
+    await expect(dialog).toBeHidden();
+  });
+
   test('first backup and full restore from the browser', async ({ page }) => {
     app = await startApp();
     const errors = [];

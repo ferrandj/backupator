@@ -63,6 +63,7 @@ const INDEX_HTML: &str = include_str!("../../web/index.html");
 const APP_JS: &str = include_str!("../../web/app.js");
 const STYLE_CSS: &str = include_str!("../../web/style.css");
 const ICON_SVG: &str = include_str!("../../web/icon.svg");
+const PCLOUD_SVG: &str = include_str!("../../web/pcloud.svg");
 
 fn asset(ct: &'static str, body: &'static str) -> Response {
     ([(header::CONTENT_TYPE, ct), (header::CACHE_CONTROL, "no-cache")], body).into_response()
@@ -74,6 +75,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/app.js", get(|| async { asset("text/javascript; charset=utf-8", APP_JS) }))
         .route("/style.css", get(|| async { asset("text/css; charset=utf-8", STYLE_CSS) }))
         .route("/icon.svg", get(|| async { asset("image/svg+xml", ICON_SVG) }))
+        .route("/pcloud.svg", get(|| async { asset("image/svg+xml", PCLOUD_SVG) }))
         .route("/api/status", get(status))
         .route("/api/settings", get(settings))
         .route("/api/history", get(history))

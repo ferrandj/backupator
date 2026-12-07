@@ -206,7 +206,7 @@ function renderJobs() {
     h('div', { class: 'row spread' }, h('h2', {}, 'Sauvegardes'), h('button', { type: 'button', class: 'primary', onclick: () => jobForm(null) }, '+ Nouvelle sauvegarde')),
     cards.length ? cards : h('div', { class: 'card empty' },
       s.keys.length ? null : h('p', {}, '1. Créez une clé de chiffrement (onglet Clés) et téléchargez-la.'),
-      s.accounts.length ? null : h('p', {}, '2. Connectez votre compte pCloud (onglet pCloud).'),
+      s.accounts.length ? null : h('p', {}, '2. Connectez votre compte pCloud (onglet Providers).'),
       h('p', {}, 'Puis créez une sauvegarde : un dossier, une destination, une planification.')),
   );
 }
@@ -277,7 +277,7 @@ function jobForm(job) {
   f.day.value = sc.day;
   f.hours.value = sc.hours;
   f.compression.value = [0, 3, 6, 12, 19].includes(j.compression) ? j.compression : 6;
-  const pcloudBox = h('div', {}, h('label', {}, 'Compte pCloud'), s.accounts.length ? f.account : h('div', { class: 'help' }, 'Aucun compte : ajoutez-en un dans l’onglet pCloud.'), h('label', {}, 'Dossier dans pCloud'), f.folder, h('div', { class: 'help' }, 'Un dossier par sauvegarde, par ex. /Backupator/Photos. Il peut déjà contenir une sauvegarde faite avec la même clé (sur un autre NAS par exemple).'));
+  const pcloudBox = h('div', {}, h('label', {}, 'Compte pCloud'), s.accounts.length ? f.account : h('div', { class: 'help' }, 'Aucun compte : ajoutez-en un dans l’onglet Providers.'), h('label', {}, 'Dossier dans pCloud'), f.folder, h('div', { class: 'help' }, 'Un dossier par sauvegarde, par ex. /Backupator/Photos. Il peut déjà contenir une sauvegarde faite avec la même clé (sur un autre NAS par exemple).'));
   const localBox = h('div', {}, h('label', {}, 'Dossier de destination (dans le conteneur)'), f.lpath);
   const schedBox = h('div', {});
   const srcPicker = h('div', {});
@@ -494,8 +494,31 @@ function renderKeys() {
 
 // ------------------------------------------------------------------------------------------------ accounts
 
+// Storage providers. Each one: how it looks in the grid and how to connect an account.
+const PROVIDERS = [
+  { id: 'pcloud', name: 'pCloud', logo: '/pcloud.svg', text: 'Stockage en ligne suisse, serveurs en Europe ou aux États-Unis.', connect: connectPcloud },
+];
+
 function renderAccounts() {
   const s = S.settings;
+  const provider = (a) => PROVIDERS.find((p) => p.id === (a.provider || 'pcloud'));
+  fill($('#tab-accounts'),
+    h('h2', {}, 'Comptes connectés'),
+    s.accounts.length ? s.accounts.map((a) => h('div', { class: 'card row spread' },
+      h('div', { class: 'row' },
+        h('img', { src: provider(a).logo, alt: '', class: 'provider-logo small' }),
+        h('div', {}, h('h3', {}, `${provider(a).name} · ${a.name}`), h('div', { class: 'small muted' }, `${a.email} · région ${a.region.toUpperCase()} · ajouté le ${fmtDate(a.added)}`))),
+      h('button', { type: 'button', class: 'danger', onclick: async () => { try { await api('DELETE', `/api/accounts/${a.id}`); refreshSettings(); } catch (e) { toast(e.message); } } }, 'Retirer')))
+      : h('p', { class: 'muted' }, 'Aucun compte pour l’instant : choisissez un provider ci-dessous.'),
+    h('h2', {}, 'Ajouter un provider'),
+    h('div', { class: 'providers' }, PROVIDERS.map((p) => h('button', { type: 'button', class: 'provider', 'data-provider': p.id, onclick: () => p.connect() },
+      h('img', { src: p.logo, alt: '', class: 'provider-logo' }),
+      h('strong', {}, p.name),
+      h('span', { class: 'small muted' }, p.text)))),
+  );
+}
+
+function connectPcloud() {
   const f = {
     name: h('input', { type: 'text', placeholder: 'facultatif' }),
     region: h('select', {}, h('option', { value: 'auto' }, 'Détection automatique'), h('option', { value: 'eu' }, 'Europe (eapi.pcloud.com)'), h('option', { value: 'us' }, 'États-Unis (api.pcloud.com)')),
@@ -503,24 +526,22 @@ function renderAccounts() {
     pass: h('input', { type: 'password', autocomplete: 'current-password' }),
     token: h('input', { type: 'text', placeholder: 'facultatif : jeton OAuth au lieu du mot de passe' }),
   };
-  fill($('#tab-accounts'),
-    h('h2', {}, 'Comptes pCloud'),
-    s.accounts.map((a) => h('div', { class: 'card row spread' },
-      h('div', {}, h('h3', {}, a.name), h('div', { class: 'small muted' }, `${a.email} · région ${a.region.toUpperCase()} · ajouté le ${fmtDate(a.added)}`)),
-      h('button', { type: 'button', class: 'danger', onclick: async () => { try { await api('DELETE', `/api/accounts/${a.id}`); refreshSettings(); } catch (e) { toast(e.message); } } }, 'Retirer'))),
-    h('div', { class: 'card' },
-      h('h3', {}, 'Ajouter un compte'),
-      h('div', { class: 'help' }, 'Le mot de passe n’est jamais enregistré ni envoyé en clair : la connexion utilise un condensé (digest) et seul le jeton de session obtenu est conservé dans /data. Les comptes avec double authentification doivent utiliser un jeton OAuth.'),
-      h('div', { class: 'grid2' }, h('div', {}, h('label', {}, 'E-mail'), f.user), h('div', {}, h('label', {}, 'Mot de passe'), f.pass)),
-      h('div', { class: 'grid2' }, h('div', {}, h('label', {}, 'Région du compte'), f.region), h('div', {}, h('label', {}, 'Nom'), f.name)),
-      h('label', {}, 'Jeton OAuth'), f.token,
-      h('div', { class: 'actions' }, h('button', { type: 'button', class: 'primary', onclick: (e) => withBusy(e.target, async () => {
-        const r = await api('POST', '/api/accounts/pcloud', { name: f.name.value, region: f.region.value, username: f.user.value, password: f.pass.value, token: f.token.value });
-        f.pass.value = '';
-        toast(`Connecté : ${r.account.email} (${fmtBytes(r.used)} utilisés sur ${fmtBytes(r.quota)})`);
-        refreshSettings();
-      }) }, 'Se connecter'))),
-  );
+  openDialog('Connecter pCloud', h('div', {},
+    h('div', { class: 'row provider-head' }, h('img', { src: '/pcloud.svg', alt: '', class: 'provider-logo' }),
+      h('div', { class: 'help' }, 'Le mot de passe n’est jamais enregistré ni envoyé en clair : la connexion utilise un condensé (digest) et seul le jeton de session obtenu est conservé dans /data. Les comptes avec double authentification doivent utiliser un jeton OAuth.')),
+    h('div', { class: 'grid2' }, h('div', {}, h('label', {}, 'E-mail'), f.user), h('div', {}, h('label', {}, 'Mot de passe'), f.pass)),
+    h('div', { class: 'grid2' }, h('div', {}, h('label', {}, 'Région du compte'), f.region), h('div', {}, h('label', {}, 'Nom'), f.name)),
+    h('label', {}, 'Jeton OAuth'), f.token), [
+    h('button', { type: 'button', onclick: closeDialog }, 'Annuler'),
+    h('button', { type: 'button', class: 'primary', onclick: (e) => withBusy(e.target, async () => {
+      const r = await api('POST', '/api/accounts/pcloud', { name: f.name.value, region: f.region.value, username: f.user.value, password: f.pass.value, token: f.token.value });
+      f.pass.value = '';
+      closeDialog();
+      toast(`Connecté : ${r.account.email} (${fmtBytes(r.used)} utilisés sur ${fmtBytes(r.quota)})`);
+      refreshSettings();
+    }) }, 'Se connecter'),
+  ]);
+  f.user.focus();
 }
 
 // ------------------------------------------------------------------------------------------------ history
