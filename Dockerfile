@@ -15,7 +15,7 @@ RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/regis
  && cp "target/$RUST_MUSL_CROSS_TARGET/release/backupator" /backupator
 
 # ---- 2. runtime: the binary, time zones, nothing else ----
-FROM alpine:3.23
+FROM alpine:3.25
 
 ARG APP_VERSION=dev
 ENV DATA_DIR=/data \
