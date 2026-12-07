@@ -8,7 +8,9 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY web ./web
-RUN --mount=type=cache,target=/root/.cargo/registry \
+# one cache per architecture: amd64 and arm64 are built at the same time and must not unpack crates into the same folder
+ARG TARGETARCH
+RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/registry \
     cargo build --release --locked --target "$RUST_MUSL_CROSS_TARGET" \
  && cp "target/$RUST_MUSL_CROSS_TARGET/release/backupator" /backupator
 
