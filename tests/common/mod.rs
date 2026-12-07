@@ -319,7 +319,15 @@ pub mod fake_pcloud {
     }
 
     fn take(c: &AtomicU32) -> bool {
-        c.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| if v > 0 { Some(v - 1) } else { None }).is_ok()
+        // compare-exchange loop (fetch_update is deprecated on recent Rust, try_update missing on older)
+        let mut v = c.load(Ordering::SeqCst);
+        while v > 0 {
+            match c.compare_exchange(v, v - 1, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return true,
+                Err(now) => v = now,
+            }
+        }
+        false
     }
 
     fn err(code: i64, msg: &str) -> Response {

@@ -95,7 +95,7 @@ pub struct Entry {
 
 impl Entry {
     pub fn chunk_ids(&self) -> impl Iterator<Item = ChunkId> + '_ {
-        self.chunks.chunks_exact(32).map(|c| c.try_into().unwrap())
+        self.chunks.as_chunks::<32>().0.iter().copied()
     }
     pub fn path_str(&self) -> String {
         String::from_utf8_lossy(&self.path).into_owned()
@@ -184,7 +184,7 @@ impl IndexPack {
         Self { id, size, entries }
     }
     pub fn chunks(&self) -> impl Iterator<Item = (ChunkId, u64, u32, u32)> + '_ {
-        self.entries.chunks_exact(48).map(|e| {
+        self.entries.as_chunks::<48>().0.iter().map(|e| {
             (
                 e[..32].try_into().unwrap(),
                 u64::from_le_bytes(e[32..40].try_into().unwrap()),
