@@ -95,6 +95,11 @@ pub fn fmt_bytes(n: u64) -> String {
     }
 }
 
+/// "0 fichier", "1 fichier", "2 fichiers" (French: singular below 2).
+pub fn plural(n: u64, one: &str, many: &str) -> String {
+    format!("{n} {}", if n < 2 { one } else { many })
+}
+
 impl Runner {
     pub fn new(store: Arc<Store>) -> Arc<Self> {
         let history: Vec<RunRecord> = std::fs::read(store.dir.join("history.json")).ok().and_then(|r| serde_json::from_slice(&r).ok()).unwrap_or_default();
@@ -241,10 +246,10 @@ impl Runner {
                     let s = backup(&repo, std::path::Path::new(&job.source), &opts, mon)?;
                     rec.snapshot = Some(s.name.clone());
                     rec.message = format!(
-                        "{} fichiers ({}), {} modifiés, {} de nouvelles données, {} envoyés",
-                        s.stats.files,
+                        "{} ({}), {}, {} de nouvelles données, {} envoyés",
+                        plural(s.stats.files, "fichier", "fichiers"),
                         fmt_bytes(s.stats.bytes),
-                        s.stats.files_changed,
+                        plural(s.stats.files_changed, "modifié", "modifiés"),
                         fmt_bytes(s.stats.new_bytes),
                         fmt_bytes(s.stats.uploaded_bytes)
                     );
@@ -257,7 +262,7 @@ impl Runner {
                     let opts = RestoreOptions { include: include.clone(), overwrite: *overwrite, ..Default::default() };
                     let r = restore(&repo, &snap, &PathBuf::from(target), &opts, mon)?;
                     rec.snapshot = Some(snap.name);
-                    rec.message = format!("{} fichiers ({}) restaurés dans {target}", r.files, fmt_bytes(r.bytes));
+                    rec.message = format!("{} ({}) dans {target}", plural(r.files, "fichier restauré", "fichiers restaurés"), fmt_bytes(r.bytes));
                     rec.details = serde_json::to_value(&r)?;
                     rec.warnings = r.warnings.iter().take(200).cloned().collect();
                 }
@@ -302,5 +307,7 @@ mod tests {
         assert_eq!(super::fmt_bytes(1536), "1,5 Ko");
         assert_eq!(super::fmt_bytes(3_000_000), "2,9 Mo");
         assert_eq!(super::fmt_bytes(50 << 30), "50 Go");
+        assert_eq!(super::plural(1, "fichier", "fichiers"), "1 fichier");
+        assert_eq!(super::plural(3, "fichier", "fichiers"), "3 fichiers");
     }
 }

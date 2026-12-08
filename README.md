@@ -1,17 +1,77 @@
+<div align="center">
+
+<img src="docs/logo.svg" alt="Backupator logo" width="128" height="128">
+
 # Backupator
 
-Encrypted, incremental backups of your NAS folders to **pCloud**, with **post-quantum** encryption.
-You pick folders, a schedule and an encryption key in a small web app; every backup only sends what changed, everything
-leaves the NAS already encrypted, and a restore can be done **anywhere** (another NAS, a laptop, a fresh container) with
-nothing but the key file.
+**Post-quantum encrypted, incremental backups of your NAS folders to pCloud.**
+<br>
+Set it up once in a small web app, forget it, and restore anywhere with nothing but your key file.
 
-It runs as a single small Docker container (one static Rust binary, about 9 MB compressed) and keeps its settings in
-one folder you mount from your NAS.
+[![CI](https://github.com/ferrandj/backupator/actions/workflows/docker.yml/badge.svg)](https://github.com/ferrandj/backupator/actions/workflows/docker.yml)
+[![Release](https://img.shields.io/github/v/release/ferrandj/backupator?label=release&color=1f4e79)](https://github.com/ferrandj/backupator/releases/latest)
+[![Image](https://img.shields.io/badge/ghcr.io-ferrandj%2Fbackupator-2d6aa3?logo=docker&logoColor=white)](https://github.com/ferrandj/backupator/pkgs/container/backupator)
+![Platforms](https://img.shields.io/badge/platforms-amd64%20%7C%20arm64-17bed0)
+![Rust](https://img.shields.io/badge/made%20with-Rust-b7410e?logo=rust)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-- Image: `ghcr.io/ferrandj/backupator`. A new GitHub Release and image is published automatically for every change on
-  the default branch that passes all tests (see [Releases & CI](#releases--ci)).
-- Architectures: `linux/amd64` and `linux/arm64`.
-- Interface in French.
+[Quick start](#quick-start-nas--any-docker-host) ·
+[Encryption](#encryption) ·
+[Restore anywhere](#restore) ·
+[Reliability](#reliability-guarantees) ·
+[For contributors & agents](AGENTS.md)
+
+<img src="docs/screenshots/jobs.png" alt="Backupator: list of scheduled backups" width="860">
+
+</div>
+
+## Why Backupator
+
+| | |
+| --- | --- |
+| 🔐 **Post-quantum encryption** | Hybrid **ML-KEM-1024 + X25519** (FIPS 203), then XChaCha20-Poly1305. Contents, file names and folder structure are encrypted on the NAS before anything leaves it. |
+| ⚡ **Incremental & deduplicated** | After the first run only what changed is read and uploaded. Moved, renamed and duplicated files are stored once. zstd compression when it helps. |
+| ⏯️ **Resumable, verified restores** | Interrupted? Run it again: it continues where it stopped, even inside a big file. Every file is checked against its hash before it gets its name. |
+| 🌍 **Restore anywhere** | Another NAS, a laptop, a fresh container: the key file and your pCloud login are all you need, from the web app or with one `docker run`. |
+| 🗓️ **Scheduled, many folders** | One backup per folder, each with its own schedule (daily, weekly, every N hours, any cron). Missed runs are caught up after downtime. |
+| 🧪 **Tested like it matters** | Interruptions at every step, corrupted data, wrong keys, random histories, a frozen format fixture, a real browser and the real container in CI. |
+
+## Screenshots
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/restore.png" alt="Restore: pick a version, browse it, choose what to restore"><br><sub><b>Restore</b>: pick a version, browse it, tick what you need.</sub></td>
+    <td width="50%"><img src="docs/screenshots/job-edit.png" alt="Editing a backup: folder, provider, key, schedule"><br><sub><b>A backup</b>: folder, provider, key and schedule.</sub></td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/providers.png" alt="Providers: connected accounts and available providers"><br><sub><b>Providers</b>: click a logo to connect an account.</sub></td>
+    <td><img src="docs/screenshots/keys.png" alt="Encryption keys"><br><sub><b>Keys</b>: create, download, import.</sub></td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/history.png" alt="History of runs"><br><sub><b>History</b> of every backup, restore and check.</sub></td>
+    <td align="center"><img src="docs/screenshots/phone.png" alt="Phone layout" width="220"><br><sub>Works on a phone too.</sub></td>
+  </tr>
+</table>
+
+## How it works
+
+```mermaid
+flowchart LR
+  subgraph NAS["Your NAS (Docker)"]
+    direction TB
+    S["/sources/photos<br>/sources/documents<br>…"] --> C["Chunking<br>(FastCDC, keyed)"]
+    C --> D{"Already<br>stored?"}
+    D -- no --> Z["zstd"] --> E["ML-KEM-1024 + X25519<br>XChaCha20-Poly1305"]
+    D -- yes --> SKIP["skipped"]
+  end
+  E -- "packs of ~16 MB,<br>opaque names" --> P[("pCloud")]
+  P -- "anywhere, with<br>the key file" --> R["Restore<br>(verified, resumable)"]
+```
+
+Backupator runs as a single small Docker container (one static Rust binary, about 9 MB compressed) with a French web
+interface, and keeps its settings in one folder you mount from your NAS. The image `ghcr.io/ferrandj/backupator` is
+published for `linux/amd64` and `linux/arm64` by GitHub Actions for every change on the default branch that passes all
+tests (see [Releases & CI](#releases--ci)).
 
 ## Quick start (NAS / any Docker host)
 

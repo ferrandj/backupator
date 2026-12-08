@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="Backupator">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2d6aa3"/>
+      <stop offset="1" stop-color="#143a5c"/>
+    </linearGradient>
+    <linearGradient id="sh" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#dbe8f5"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="url(#bg)"/>
+  <!-- cloud behind -->
+  <path d="M30 86h66a15 15 0 0 0 2-29.9A22 22 0 0 0 56 50a17 17 0 0 0-26 36z" fill="#ffffff" opacity=".16"/>
+  <!-- shield -->
+  <path d="M64 22l30 11v22c0 21-13 37-30 43-17-6-30-22-30-43V33z" fill="url(#sh)"/>
+  <!-- padlock -->
+  <path d="M54 58v-7a10 10 0 0 1 20 0v7" fill="none" stroke="#1f4e79" stroke-width="5" stroke-linecap="round"/>
+  <rect x="49" y="57" width="30" height="22" rx="4" fill="#1f4e79"/>
+  <circle cx="64" cy="66" r="3.4" fill="#fff"/>
+  <rect x="62.4" y="67" width="3.2" height="7" rx="1.6" fill="#fff"/>
+  <!-- upload arrow -->
+  <circle cx="98" cy="98" r="17" fill="#17bed0" stroke="#143a5c" stroke-width="3"/>
+  <path d="M98 108V89m-7 7l7-7 7 7" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

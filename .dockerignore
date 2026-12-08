@@ -6,3 +6,4 @@ tests
 *.md
 docker-compose*.yml
 scripts
+docs

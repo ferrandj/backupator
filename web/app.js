@@ -49,12 +49,13 @@ function toast(msg) {
   toast.timer = setTimeout(() => t.classList.remove('show'), 3500);
 }
 
+const REGION = { eu: 'Europe', us: 'États-Unis' };
 const fmtBytes = (n) => {
   if (!n) return '0 o';
   const u = ['o', 'Ko', 'Mo', 'Go', 'To'];
   let i = 0;
   while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
-  return `${n.toFixed(i && n < 10 ? 1 : 0)} ${u[i]}`;
+  return `${n.toFixed(i && n < 10 ? 1 : 0).replace('.', ',')} ${u[i]}`;
 };
 const fmtDate = (s) => (s ? new Date(s).toLocaleString('fr-FR', { dateStyle: 'medium', timeStyle: 'short' }) : '—');
 const fmtDur = (s) => (s < 60 ? `${Math.round(s)} s` : s < 3600 ? `${Math.round(s / 60)} min` : `${(s / 3600).toFixed(1)} h`);
@@ -257,7 +258,7 @@ function jobForm(job) {
     name: h('input', { type: 'text', value: j.name, placeholder: 'Photos', required: true }),
     source: h('input', { type: 'text', value: j.source }),
     dtype: h('select', {}, h('option', { value: 'pcloud' }, 'pCloud'), h('option', { value: 'local' }, 'Dossier (disque USB, autre partage…)')),
-    account: h('select', {}, s.accounts.map((a) => h('option', { value: a.id }, `${a.name} (${a.region.toUpperCase()})`))),
+    account: h('select', {}, s.accounts.map((a) => h('option', { value: a.id }, REGION[a.region] ? `${a.name} (${REGION[a.region]})` : a.name))),
     folder: h('input', { type: 'text', value: j.destination.folder || '/Backupator/' }),
     lpath: h('input', { type: 'text', value: j.destination.path || '/backups/' }),
     key: h('select', {}, s.keys.map((k) => h('option', { value: k.id }, `${k.name} (${k.id})`))),
@@ -507,7 +508,7 @@ function renderAccounts() {
     s.accounts.length ? s.accounts.map((a) => h('div', { class: 'card row spread' },
       h('div', { class: 'row' },
         h('img', { src: provider(a).logo, alt: '', class: 'provider-logo small' }),
-        h('div', {}, h('h3', {}, `${provider(a).name} · ${a.name}`), h('div', { class: 'small muted' }, `${a.email} · région ${a.region.toUpperCase()} · ajouté le ${fmtDate(a.added)}`))),
+        h('div', {}, h('h3', {}, `${provider(a).name} · ${a.name}`), h('div', { class: 'small muted' }, [a.email, REGION[a.region], `ajouté le ${fmtDate(a.added)}`].filter(Boolean).join(' · ')))),
       h('button', { type: 'button', class: 'danger', onclick: async () => { try { await api('DELETE', `/api/accounts/${a.id}`); refreshSettings(); } catch (e) { toast(e.message); } } }, 'Retirer')))
       : h('p', { class: 'muted' }, 'Aucun compte pour l’instant : choisissez un provider ci-dessous.'),
     h('h2', {}, 'Ajouter un provider'),

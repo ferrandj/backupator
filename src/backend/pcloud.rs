@@ -315,14 +315,13 @@ impl Backend for PCloud {
     }
 
     fn describe(&self) -> String {
-        let region = if self.creds.api.contains("eapi") {
-            "EU"
-        } else if self.creds.api.contains("api.pcloud") {
-            "US"
+        if self.creds.api == API_EU {
+            format!("pCloud (EU) {}", self.root)
+        } else if self.creds.api == API_US {
+            format!("pCloud (US) {}", self.root)
         } else {
-            "custom"
-        };
-        format!("pCloud ({region}) {}", self.root)
+            format!("pCloud {}", self.root)
+        }
     }
 }
 
