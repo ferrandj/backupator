@@ -1,8 +1,8 @@
 //! pCloud (https://docs.pcloud.com) over its HTTP JSON API.
 //!
-//! * Login: `getdigest` + `userinfo` with a password *digest* (the password itself never travels); only the resulting
-//!   auth token is stored. OAuth access tokens are accepted too.
-//! * Upload: `PUT uploadfile` with `nopartial=1` (an interrupted upload leaves nothing behind), then the size and the
+//! * Login: `POST userinfo` with e-mail and password inside TLS (never in a URL); only the resulting auth token is
+//!   stored, never the password. OAuth access tokens are accepted too.
+//! * Upload: `POST uploadfile` (multipart/form-data) with `nopartial=1` (an interrupted upload leaves nothing behind), then the size and the
 //!   checksum pCloud computed are compared with ours: a corrupted upload is detected and redone.
 //! * Download: `getfilelink` then a plain GET on one of the returned content hosts.
 //! * Accounts live either in the US (`api.pcloud.com`) or in the EU (`eapi.pcloud.com`).
@@ -88,35 +88,48 @@ fn get_json(agent: &ureq::Agent, api: &str, method: &str, params: &[(&str, &str)
 }
 
 /// Log in with e-mail and password and return a reusable token. `api` = `None` tries the EU then the US region.
+///
+/// The password is sent once, in the body of a POST inside TLS (never in a URL, never stored); only the token pCloud
+/// returns is kept. pCloud's "digest" login is documented but answers "1000 Log in required" for every account, even
+/// unknown ones, so it is not used.
 pub fn login(api: Option<&str>, username: &str, password: &str) -> Result<Credentials> {
     let candidates: Vec<&str> = match api {
         Some(a) => vec![a],
         None => vec![API_EU, API_US],
     };
-    let mut last = None;
+    let mut first_err = None;
     for api in candidates {
         let agent = agent_for(api);
         let res = (|| -> Result<Credentials> {
-            let d = get_json(&agent, api, "getdigest", &[], "getdigest")?;
-            let digest = d.get("digest").and_then(Value::as_str).context("pCloud: no digest")?.to_string();
-            let user_hash = hex::encode(Sha1::digest(username.to_lowercase().as_bytes()));
-            let pd = hex::encode(Sha1::digest(format!("{password}{user_hash}{digest}").as_bytes()));
-            let v = get_json(
-                &agent,
-                api,
-                "userinfo",
-                &[("getauth", "1"), ("logout", "1"), ("username", username), ("digest", &digest), ("passworddigest", &pd)],
-                "login",
-            )?;
+            let mut resp = agent
+                .post(&format!("{api}/userinfo"))
+                .send_form([("getauth", "1"), ("logout", "1"), ("username", username), ("password", password)])
+                .context("pCloud login: network error")?;
+            let status = resp.status().as_u16();
+            let body = resp.body_mut().with_config().limit(1 << 20).read_to_string()?;
+            if status >= 400 {
+                bail!("pCloud login: HTTP {status}");
+            }
+            let v: Value = serde_json::from_str(&body).context("pCloud returned an invalid answer to the login")?;
+            match v.get("result").and_then(Value::as_i64).unwrap_or(-1) {
+                0 => {}
+                2000 => bail!(Permanent("pCloud: wrong e-mail or password (or the account is in the other region)".into())),
+                4000 => bail!(Permanent("pCloud: too many login attempts from this address, wait a while".into())),
+                code => {
+                    let msg = v.get("error").and_then(Value::as_str).unwrap_or("unknown error");
+                    bail!(Permanent(format!("pCloud refused the login ({code} {msg}). With two-factor authentication, use an OAuth access token instead")))
+                }
+            }
             let token = v.get("auth").and_then(Value::as_str).context("pCloud: no auth token returned")?;
             Ok(Credentials { api: api.to_string(), token: token.to_string(), kind: TokenKind::Auth })
         })();
         match res {
             Ok(c) => return Ok(c),
-            Err(e) => last = Some(e),
+            // keep the first error: with automatic region, the EU answer is as meaningful as the US one
+            Err(e) => first_err = first_err.or(Some(e)),
         }
     }
-    Err(last.unwrap_or_else(|| anyhow!("login failed")))
+    Err(first_err.unwrap_or_else(|| anyhow!("login failed")))
 }
 
 /// Account information (e-mail, quota), also a cheap way to validate a token.
@@ -206,15 +219,24 @@ impl Backend for PCloud {
         let dir = if dir.is_empty() { "/" } else { dir };
         self.ensure_dir(dir)?;
         let tp = token_param(&self.creds);
+        // POST multipart/form-data, as documented and used by pCloud's own clients (pCloud never answers a PUT upload)
+        let boundary = format!("backupator-{}", hex::encode(crate::crypto::random_bytes::<12>()));
+        let mut form = Vec::with_capacity(data.len() + 256);
+        form.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+                .as_bytes(),
+        );
+        form.extend_from_slice(data);
+        form.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
         let mut resp = self
             .agent
-            .put(&format!("{}/uploadfile", self.creds.api))
+            .post(&format!("{}/uploadfile", self.creds.api))
             .query("path", dir)
             .query("filename", name)
             .query("nopartial", "1")
             .query(tp.0, tp.1)
-            .header("Content-Type", "application/octet-stream")
-            .send(data)
+            .header("Content-Type", &format!("multipart/form-data; boundary={boundary}"))
+            .send(&form[..])
             .with_context(|| format!("upload of {rel}: network error"))?;
         let status = resp.status().as_u16();
         let body = resp.body_mut().with_config().limit(16 << 20).read_to_string()?;
@@ -343,14 +365,5 @@ mod tests {
         assert!(super::super::is_permanent(&map_error(2000, "Log in failed.", "x")));
         assert!(super::super::is_permanent(&map_error(2008, "quota", "x")));
         assert!(!super::super::is_permanent(&map_error(5000, "Internal error", "x")));
-    }
-
-    #[test]
-    fn password_digest_matches_reference_algorithm() {
-        // sha1(password + sha1(lower(username)) + digest), as in pCloud's documentation and SDKs
-        let user_hash = hex::encode(Sha1::digest("user@example.com".as_bytes()));
-        let pd = hex::encode(Sha1::digest(format!("secret{user_hash}DIGEST").as_bytes()));
-        assert_eq!(user_hash.len(), 40);
-        assert_eq!(pd.len(), 40);
     }
 }

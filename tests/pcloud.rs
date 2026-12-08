@@ -21,14 +21,17 @@ fn creds(api: &str) -> Credentials {
 }
 
 #[test]
-fn login_with_password_digest() {
-    let (_f, api) = fake_pcloud::start();
+fn login_with_password_over_post_never_in_the_url() {
+    let (f, api) = fake_pcloud::start();
     let c = pcloud::login(Some(&api), USER, PASSWORD).unwrap();
     assert_eq!(c.token, TOKEN);
     // e-mail is case-insensitive for pCloud
     assert!(pcloud::login(Some(&api), &USER.to_uppercase(), PASSWORD).is_ok());
     let e = pcloud::login(Some(&api), USER, "wrong").unwrap_err();
     assert!(is_permanent(&e), "{e:#}");
+    assert!(format!("{e:#}").contains("wrong e-mail or password"), "{e:#}");
+    assert_eq!(f.logins.load(Ordering::SeqCst), 3, "the login is a POST");
+    assert_eq!(f.password_in_url.load(Ordering::SeqCst), 0, "the password must never be put in a URL");
     let (email, _, quota) = pcloud::account_info(&c).unwrap();
     assert_eq!(email, USER);
     assert!(quota > 0);

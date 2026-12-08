@@ -284,7 +284,7 @@ pub mod fake_pcloud {
         extract::{Path as AxPath, Query, State},
         http::{HeaderMap, StatusCode},
         response::{IntoResponse, Response},
-        routing::{get, put},
+        routing::{get, post},
     };
     use serde_json::{Value, json};
     use sha1::Sha1;
@@ -316,6 +316,8 @@ pub mod fake_pcloud {
         pub downloads: AtomicU64,
         pub digest_counter: AtomicU64,
         pub digests: Mutex<HashMap<String, ()>>,
+        pub logins: AtomicU64,
+        pub password_in_url: AtomicU64,
     }
 
     fn take(c: &AtomicU32) -> bool {
@@ -363,16 +365,12 @@ pub mod fake_pcloud {
             return ok(json!({"digest": d}));
         }
         if method == "userinfo" && q.contains_key("getauth") {
-            let digest = q.get("digest").cloned().unwrap_or_default();
-            if f.digests.lock().unwrap().remove(&digest).is_none() {
-                return err(2000, "Log in failed.");
+            // like the real pCloud (checked in December 2026): the documented digest login answers 1000 for every
+            // account, and a password must never be put in a URL by our client
+            if q.contains_key("password") {
+                f.password_in_url.fetch_add(1, Ordering::SeqCst);
             }
-            let uh = hex::encode(Sha1::digest(USER.to_lowercase().as_bytes()));
-            let expected = hex::encode(Sha1::digest(format!("{PASSWORD}{uh}{digest}").as_bytes()));
-            if q.get("username").map(|u| u.to_lowercase()) != Some(USER.to_lowercase()) || q.get("passworddigest") != Some(&expected) {
-                return err(2000, "Log in failed.");
-            }
-            return ok(json!({"auth": TOKEN, "email": USER}));
+            return err(1000, "Log in required.");
         }
         if !authed(&q) {
             return err(1000, "Log in required.");
@@ -425,7 +423,40 @@ pub mod fake_pcloud {
         }
     }
 
-    async fn upload(State(f): State<Arc<Fake>>, Query(q): Query<HashMap<String, String>>, body: Bytes) -> Response {
+    async fn userinfo_get(st: State<Arc<Fake>>, q: Query<HashMap<String, String>>) -> Response {
+        api(st, AxPath("userinfo".to_string()), q).await
+    }
+
+    /// `POST userinfo` with a form body: the login that works on the real pCloud.
+    async fn login_post(State(f): State<Arc<Fake>>, axum::extract::Form(q): axum::extract::Form<HashMap<String, String>>) -> Response {
+        f.logins.fetch_add(1, Ordering::SeqCst);
+        if !q.contains_key("getauth") {
+            return err(1000, "Log in required.");
+        }
+        match (q.get("username"), q.get("password")) {
+            (Some(u), Some(p)) if u.to_lowercase() == USER.to_lowercase() && p == PASSWORD => ok(json!({"auth": TOKEN, "email": USER})),
+            (Some(_), Some(_)) => err(2000, "Log in failed."),
+            _ => err(1000, "Log in required."),
+        }
+    }
+
+    /// The file part of a multipart/form-data body (the only upload format the real pCloud answers).
+    fn multipart_file(headers: &HeaderMap, body: &[u8]) -> Option<(String, Vec<u8>)> {
+        let ct = headers.get("content-type")?.to_str().ok()?;
+        let boundary = ct.strip_prefix("multipart/form-data; boundary=")?;
+        let start = format!("--{boundary}\r\n");
+        let end = format!("\r\n--{boundary}--\r\n");
+        let inner = body.strip_prefix(start.as_bytes())?.strip_suffix(end.as_bytes())?;
+        let sep = inner.windows(4).position(|w| w == b"\r\n\r\n")?;
+        let head = std::str::from_utf8(&inner[..sep]).ok()?;
+        let filename = head.split("filename=\"").nth(1)?.split('"').next()?.to_string();
+        head.contains("name=\"file\"").then(|| (filename, inner[sep + 4..].to_vec()))
+    }
+
+    async fn upload(State(f): State<Arc<Fake>>, Query(q): Query<HashMap<String, String>>, headers: HeaderMap, body: Bytes) -> Response {
+        let Some((part_name, part)) = multipart_file(&headers, &body) else {
+            return err(2001, "test server: expected a multipart/form-data upload");
+        };
         if !authed(&q) {
             return err(1000, "Log in required.");
         }
@@ -439,9 +470,9 @@ pub mod fake_pcloud {
         if dir != "/" && !f.dirs.lock().unwrap().contains(&dir) {
             return err(2005, "Directory does not exist.");
         }
-        let name = q.get("filename").cloned().unwrap_or_default();
+        let name = q.get("filename").cloned().unwrap_or(part_name);
         let full = if dir == "/" { format!("/{name}") } else { format!("{dir}/{name}") };
-        let mut data = body.to_vec();
+        let mut data = part;
         if take(&f.truncate_uploads) {
             data.truncate(data.len() / 2);
         }
@@ -478,8 +509,9 @@ pub mod fake_pcloud {
             let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
             rt.block_on(async move {
                 let app = Router::new()
-                    .route("/uploadfile", put(upload))
+                    .route("/uploadfile", post(upload))
                     .route("/dl/{*path}", get(download))
+                    .route("/userinfo", get(userinfo_get).post(login_post))
                     .route("/{method}", get(api))
                     .layer(axum::extract::DefaultBodyLimit::max(256 << 20))
                     .with_state(f2.clone());

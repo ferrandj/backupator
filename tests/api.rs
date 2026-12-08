@@ -317,7 +317,10 @@ fn pcloud_account_and_backup_through_the_api() {
     let (fake, api) = fake_pcloud::start();
     let t = tempfile::tempdir().unwrap();
     let app = start(&t.path().join("data"), None);
-    assert!(app.err("POST", "/api/accounts/pcloud", Some(json!({"region": api, "username": fake_pcloud::USER, "password": "wrong"}))).contains("refused"));
+    assert!(
+        app.err("POST", "/api/accounts/pcloud", Some(json!({"region": api, "username": fake_pcloud::USER, "password": "wrong"})))
+            .contains("wrong e-mail or password")
+    );
     let acc = app.ok("POST", "/api/accounts/pcloud", Some(json!({"region": api, "username": fake_pcloud::USER, "password": fake_pcloud::PASSWORD})));
     assert_eq!(acc["account"]["email"], fake_pcloud::USER);
     let acc_id = acc["account"]["id"].as_str().unwrap().to_string();

@@ -53,7 +53,7 @@ Change the Dockerfile, the entrypoint or anything about `/data` → run the cont
    atomically (temp file, fsync, rename, fsync of the folder). An interruption at any point must leave every earlier
    snapshot restorable and the next run able to complete.
 4. **No secret leaves the NAS in clear.** Not file names, not sizes in clear, not the key. The pCloud password is never
-   stored or sent in clear (digest login). Keys and settings in `/data` are `0600`. Never log secrets or tokens.
+   stored, and only sent once inside TLS in a POST body (never in a URL). Keys and settings in `/data` are `0600`. Never log secrets or tokens.
 5. **Restore anywhere.** A restore must only need the key file and access to the destination, never `/data` or the cache.
 6. **Do not weaken the crypto choices** (ML-KEM-1024 + X25519 hybrid, XChaCha20-Poly1305, 256-bit keys) or replace
    crates with unreviewed ones.
@@ -66,8 +66,11 @@ Change the Dockerfile, the entrypoint or anything about `/data` → run the cont
   a new test by running it 30+ times in a loop before trusting it).
 - Tests must also pass as a non-root user (GitHub runners are not root); root-only behaviour is guarded with `geteuid`.
 - Never skip, ignore or loosen a test to get CI green.
-- The pCloud client is tested against the fake server in `tests/common/mod.rs`, which follows pCloud's documented API.
-  Keep it faithful when you add calls.
+- The pCloud client is tested against the fake server in `tests/common/mod.rs`. It mirrors how the **real** pCloud
+  behaves, which differs from its documentation: the digest login always answers `1000 Log in required`, and a `PUT`
+  upload never gets an answer. Login is `POST userinfo` (form body), upload is `POST uploadfile` (multipart). Check any
+  new call against the real API (with a fake token, wrong credentials give 2000, an unknown method gives HTTP 404)
+  and keep the fake faithful.
 
 ## Web UI
 

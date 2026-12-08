@@ -529,7 +529,7 @@ function connectPcloud() {
   };
   openDialog('Connecter pCloud', h('div', {},
     h('div', { class: 'row provider-head' }, h('img', { src: '/pcloud.svg', alt: '', class: 'provider-logo' }),
-      h('div', { class: 'help' }, 'Le mot de passe n’est jamais enregistré ni envoyé en clair : la connexion utilise un condensé (digest) et seul le jeton de session obtenu est conservé dans /data. Les comptes avec double authentification doivent utiliser un jeton OAuth.')),
+      h('div', { class: 'help' }, 'Le mot de passe n’est jamais enregistré : il est envoyé une seule fois à pCloud dans une connexion chiffrée (TLS), et seul le jeton de session obtenu est conservé dans /data. Les comptes avec double authentification doivent utiliser un jeton OAuth.')),
     h('div', { class: 'grid2' }, h('div', {}, h('label', {}, 'E-mail'), f.user), h('div', {}, h('label', {}, 'Mot de passe'), f.pass)),
     h('div', { class: 'grid2' }, h('div', {}, h('label', {}, 'Région du compte'), f.region), h('div', {}, h('label', {}, 'Nom'), f.name)),
     h('label', {}, 'Jeton OAuth'), f.token), [

@@ -243,8 +243,8 @@ docker build -t backupator:test . && bash scripts/container-smoke.sh backupator:
 - **No pruning yet:** every version is kept forever at the destination (deduplication keeps that cheap, but the space
   is never reclaimed). Deleting old versions safely is the next feature.
 - **pCloud only** for now (plus a local / mounted folder as a destination, used by the tests and useful for a USB disk).
-- The pCloud client is tested against a fake server that follows pCloud's documented API; use *Tester la destination*
-  once after adding your account to check it against the real service.
+- The pCloud client is tested against a fake server that mirrors the real pCloud API (login and upload formats were
+  checked against pCloud itself); use *Tester la destination* once after adding your account.
 - One task runs at a time (backups, restores and checks queue up), to spare the NAS's CPU, disk and bandwidth.
 
 ## License
