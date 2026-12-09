@@ -69,13 +69,9 @@ fn asset(ct: &'static str, body: &'static str) -> Response {
     ([(header::CONTENT_TYPE, ct), (header::CACHE_CONTROL, "no-cache")], body).into_response()
 }
 
-pub fn router(state: Arc<AppState>) -> Router {
+/// The JSON API used by the web interface (and, internally, by the MCP tools).
+fn api_routes() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/", get(|| async { asset("text/html; charset=utf-8", INDEX_HTML) }))
-        .route("/app.js", get(|| async { asset("text/javascript; charset=utf-8", APP_JS) }))
-        .route("/style.css", get(|| async { asset("text/css; charset=utf-8", STYLE_CSS) }))
-        .route("/icon.svg", get(|| async { asset("image/svg+xml", ICON_SVG) }))
-        .route("/pcloud.svg", get(|| async { asset("image/svg+xml", PCLOUD_SVG) }))
         .route("/api/status", get(status))
         .route("/api/settings", get(settings))
         .route("/api/history", get(history))
@@ -95,9 +91,24 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/jobs/{id}/snapshots/{name}/ls", get(ls))
         .route("/api/destinations/test", post(test_destination))
         .route("/api/tasks/{id}/cancel", post(cancel))
+        .route("/api/mcp/tokens", post(create_mcp_token))
+        .route("/api/mcp/tokens/{id}", delete(delete_mcp_token))
+}
+
+pub fn router(state: Arc<AppState>) -> Router {
+    // the MCP endpoint has its own authentication (token) and calls the API routes internally, without the browser guard
+    let mcp = super::mcp::routes(state.clone(), api_routes().with_state(state.clone()));
+    Router::new()
+        .route("/", get(|| async { asset("text/html; charset=utf-8", INDEX_HTML) }))
+        .route("/app.js", get(|| async { asset("text/javascript; charset=utf-8", APP_JS) }))
+        .route("/style.css", get(|| async { asset("text/css; charset=utf-8", STYLE_CSS) }))
+        .route("/icon.svg", get(|| async { asset("image/svg+xml", ICON_SVG) }))
+        .route("/pcloud.svg", get(|| async { asset("image/svg+xml", PCLOUD_SVG) }))
+        .merge(api_routes())
         .layer(middleware::from_fn_with_state(state.clone(), guard))
         .route("/healthz", get(|| async { "ok" }))
         .with_state(state)
+        .merge(mcp)
 }
 
 /// Optional password (Basic auth) and protection against cross-site requests; security headers.
@@ -125,9 +136,7 @@ async fn guard(State(st): S, req: Request, next: Next) -> Response {
     resp
 }
 
-fn constant_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
+use super::store::constant_eq;
 
 // ------------------------------------------------------------------------------------------------ views
 
@@ -176,6 +185,7 @@ async fn settings(State(st): S) -> ApiResult {
         "accounts": s.accounts.iter().map(account_view).collect::<Vec<_>>(),
         "keys": s.keys,
         "jobs": jobs,
+        "mcp_tokens": s.mcp_tokens.iter().map(|t| json!({"id": t.id, "name": t.name, "created": t.created})).collect::<Vec<_>>(),
     })))
 }
 
@@ -500,17 +510,22 @@ struct LsQ {
 async fn ls(State(st): S, AxPath((id, name)): AxPath<(String, String)>, Query(q): Query<LsQ>) -> ApiResult {
     let st2 = st.clone();
     let v = blocking(move || {
+        // "latest" (or the beginning of a name) is resolved each time, then cached under the real name
+        let exact = name != "latest";
         let cache_key = format!("{id}/{name}");
-        let cached = st2.tree_cache.lock().unwrap().as_ref().filter(|(k, _)| *k == cache_key).map(|(_, t)| t.clone());
-        let tree = match cached {
-            Some(t) => t,
+        let cached = st2.tree_cache.lock().unwrap().as_ref().filter(|(k, _)| exact && *k == cache_key).map(|(_, t)| t.clone());
+        let (tree, name) = match cached {
+            Some(t) => (t, name),
             None => {
                 let job = st2.store.job(&id)?;
                 let repo = st2.store.repo(&job, false)?;
-                let snap = repo.load_snapshot(&name)?;
+                let snap = match repo.load_snapshot(&name) {
+                    Ok(s) if exact => s,
+                    _ => repo.find_snapshot(&name)?,
+                };
                 let t = Arc::new(repo.load_tree(&snap)?);
-                *st2.tree_cache.lock().unwrap() = Some((cache_key, t.clone()));
-                t
+                *st2.tree_cache.lock().unwrap() = Some((format!("{id}/{}", snap.name), t.clone()));
+                (t, snap.name)
             }
         };
         let dir = q.path.trim_matches('/').as_bytes().to_vec();
@@ -549,7 +564,7 @@ async fn ls(State(st): S, AxPath((id, name)): AxPath<(String, String)>, Query(q)
                 })
             })
             .collect();
-        Ok(json!({ "path": String::from_utf8_lossy(&dir), "entries": list }))
+        Ok(json!({ "snapshot": name, "path": String::from_utf8_lossy(&dir), "entries": list }))
     })
     .await?;
     Ok(Json(v))
@@ -570,6 +585,16 @@ async fn test_destination(State(st): S, Json(b): Json<TestDest>) -> ApiResult {
     })
     .await?;
     Ok(Json(v))
+}
+
+async fn create_mcp_token(State(st): S, Json(b): Json<NameBody>) -> ApiResult {
+    let (t, secret) = st.store.add_mcp_token(&b.name)?;
+    Ok(Json(json!({ "token": {"id": t.id, "name": t.name, "created": t.created}, "secret": secret })))
+}
+
+async fn delete_mcp_token(State(st): S, AxPath(id): AxPath<String>) -> ApiResult {
+    st.store.delete_mcp_token(&id)?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 async fn cancel(State(st): S, AxPath(id): AxPath<u64>) -> ApiResult {

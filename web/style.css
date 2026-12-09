@@ -70,3 +70,10 @@ details summary { cursor: pointer; color: var(--muted); }
 .provider-logo.small { width: 36px; height: 36px; }
 .provider-head { flex-wrap: nowrap; align-items: flex-start; }
 .provider-head .help { flex: 1; margin: 0; }
+
+/* MCP */
+.code { position: relative; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; margin: 6px 0 10px; }
+.code pre { margin: 0; padding: 10px 84px 10px 12px; font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap; word-break: break-all; }
+.code .small-btn { position: absolute; top: 6px; right: 6px; padding: 4px 10px; font-size: 13px; }
+.token-row { padding: 8px 0; border-bottom: 1px solid var(--line); }
+.steps { margin: 6px 0 8px; padding-left: 20px; }

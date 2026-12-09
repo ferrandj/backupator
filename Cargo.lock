@@ -219,6 +219,7 @@ dependencies = [
  "sha3",
  "tempfile",
  "tokio",
+ "tower",
  "ureq",
  "x25519-dalek",
  "zeroize",

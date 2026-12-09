@@ -31,10 +31,10 @@ Change the Dockerfile, the entrypoint or anything about `/data` → run the cont
 | `src/restore.rs` | Resumable restore: `.name.bkp-part` files, journal in `<target>/.backupator-restore/`, pack cache, compare phase |
 | `src/check.rs` | Quick and deep verification of a destination |
 | `src/backend/` | `Backend` trait, `Retry`, `local.rs` (atomic writes), `pcloud.rs` (pCloud HTTP API) |
-| `src/app/` | Web app: `store.rs` (settings, keys in `/data`), `runner.rs` (one task at a time, history), `schedule.rs` (cron, catch-up), `server.rs` (axum routes, auth, CSRF header, CSP) |
+| `src/app/` | Web app: `store.rs` (settings, keys in `/data`), `runner.rs` (one task at a time, history), `schedule.rs` (cron, catch-up), `server.rs` (axum routes, auth, CSRF header, CSP), `mcp.rs` (MCP server on `/mcp`: tokens, JSON-RPC, tools) |
 | `src/main.rs` | CLI: `serve`, `keygen`, `snapshots`, `restore`, `backup`, `check` |
 | `web/` | Static UI (vanilla JS, French), embedded in the binary with `include_str!` |
-| `tests/` | `backup_restore.rs` (reliability), `api.rs`, `pcloud.rs` (fake pCloud server in `common/`), `format_fixture.rs` |
+| `tests/` | `backup_restore.rs` (reliability), `api.rs`, `mcp.rs` (everything through MCP only), `pcloud.rs` (fake pCloud server in `common/`), `format_fixture.rs` |
 | `tests/fixtures/repo-v1/` | A frozen v1 repository + its key: **every version must restore it byte for byte** |
 | `e2e/` | Playwright tests of the UI against the real binary |
 | `scripts/container-smoke.sh` | Smoke test of the built image (backup, restore, kill + resume, recreate, permissions) |
@@ -80,6 +80,17 @@ Change the Dockerfile, the entrypoint or anything about `/data` → run the cont
 - Every write request sends the `X-Backupator` header (CSRF protection); keep that for new endpoints.
 - Storage providers are listed in `PROVIDERS` (`web/app.js`); a new provider needs a backend in `src/backend/`, a
   connect form, a logo in `web/` and fake-server tests.
+
+## MCP server
+
+- `src/app/mcp.rs` serves MCP (Streamable HTTP, JSON responses, no SSE) on `POST /mcp`. Access is a token from the
+  MCP tab in `Authorization: Bearer`, `X-API-Key` or `X-Auth-Token`; tokens are stored as BLAKE3 hashes in
+  `settings.json` and never open `/api`. The web password and the browser header never open `/mcp`.
+- Tools call the `/api` routes in-process (`api_routes()` in `server.rs`), so the web app and MCP behave the same.
+  **Every new API feature gets an MCP tool** in `tools()` + `call_tool()`, with honest `readOnlyHint`/`destructiveHint`, and
+  is exercised in `tests/mcp.rs` (`complete_management_through_mcp_only` must keep managing everything through MCP alone).
+- Claude's connectors send static headers only from an allowlist (`authorization`, `x-api-key`, `x-auth-token`): do not
+  move the token elsewhere. Keep `Origin` checking (DNS rebinding) and the `MCP-Protocol-Version` check.
 
 ## Releases and commits
 

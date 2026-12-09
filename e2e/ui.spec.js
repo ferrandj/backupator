@@ -50,6 +50,36 @@ test.describe('Backupator UI', () => {
   let app;
   test.afterEach(() => { if (app) app.proc.kill(); });
 
+  test('MCP tab: create a token, use it, revoke it', async ({ page }) => {
+    app = await startApp();
+    await page.goto(app.base);
+    await page.getByRole('button', { name: 'MCP' }).click();
+    await expect(page.getByText('Aucun jeton')).toBeVisible();
+    await page.getByPlaceholder('Nom du jeton (ex. Claude téléphone)').fill('Claude téléphone');
+    await page.getByRole('button', { name: 'Créer un jeton' }).click();
+    const shown = page.locator('.alert .code pre');
+    await expect(shown).toHaveText(/^bkp_[0-9a-f]{64}$/);
+    const token = (await shown.textContent()).trim();
+    // the setup snippets carry the address and the token
+    await expect(page.locator('.code pre', { hasText: 'claude mcp add' })).toContainText(`${app.base}/mcp`);
+    await expect(page.locator('.code pre', { hasText: 'claude mcp add' })).toContainText(token);
+    // the token works for an MCP client
+    const call = (t) => fetch(`${app.base}/mcp`, { method: 'POST', headers: { Authorization: `Bearer ${t}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) });
+    const r = await call(token);
+    expect(r.status).toBe(200);
+    expect((await r.json()).result.tools.length).toBeGreaterThan(15);
+    // after a reload it is never shown again
+    await page.reload();
+    await page.getByRole('button', { name: 'MCP' }).click();
+    await expect(page.getByText('Claude téléphone')).toBeVisible();
+    await expect(page.locator('body')).not.toContainText(token);
+    // revoke
+    await page.getByRole('button', { name: 'Révoquer' }).click();
+    await page.locator('#dialog').getByRole('button', { name: 'Révoquer' }).click();
+    await expect(page.getByText('Aucun jeton')).toBeVisible();
+    expect((await call(token)).status).toBe(401);
+  });
+
   test('providers tab: clicking the pCloud logo opens its connection form', async ({ page }) => {
     app = await startApp();
     await page.goto(app.base);

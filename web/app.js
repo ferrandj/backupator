@@ -561,6 +561,64 @@ async function renderHistory() {
         r.warnings && r.warnings.length ? h('details', {}, h('summary', {}, `${r.warnings.length} message(s)`), h('div', { class: 'small mono' }, r.warnings.map((w) => h('div', {}, w)))) : null)))))) : h('div', { class: 'card empty' }, 'Rien pour l’instant.'));
 }
 
+// ------------------------------------------------------------------------------------------------ MCP
+
+/** Copy text, also on plain http (no clipboard API there): select it in a hidden field. */
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); } catch {
+    const t = h('textarea', {}, text); document.body.append(t); t.select(); document.execCommand('copy'); t.remove();
+  }
+  toast('Copié');
+}
+
+function codeBlock(text) {
+  return h('div', { class: 'code' }, h('pre', {}, text), h('button', { type: 'button', class: 'small-btn', onclick: () => copyText(text) }, 'Copier'));
+}
+
+function renderMcp() {
+  const s = S.settings;
+  const url = `${location.origin}/mcp`;
+  const token = S.newMcpToken ? S.newMcpToken.secret : '<votre-jeton>';
+  const name = h('input', { type: 'text', placeholder: 'Nom du jeton (ex. Claude téléphone)' });
+  fill($('#tab-mcp'),
+    h('h2', {}, 'Accès MCP (Claude et autres assistants)'),
+    h('div', { class: 'card' },
+      h('p', {}, 'Le serveur MCP permet à un assistant IA de tout gérer : sauvegardes, planifications, restaurations, vérifications, clés, comptes pCloud, historique. Il fait exactement ce que fait cette interface, avec les mêmes vérifications.'),
+      h('label', {}, 'Adresse du serveur MCP'), codeBlock(url),
+      h('div', { class: 'help' }, 'Pour Claude sur le web, le téléphone ou Claude Desktop, cette adresse doit être joignable depuis Internet en HTTPS (proxy inverse du NAS, tunnel…). Claude Code sur votre réseau peut utiliser l’adresse locale.')),
+    S.newMcpToken ? h('div', { class: 'alert warn' },
+      h('strong', {}, `Jeton « ${S.newMcpToken.token.name} » créé. Copiez-le maintenant : il ne sera plus jamais affiché.`),
+      codeBlock(S.newMcpToken.secret)) : null,
+    h('div', { class: 'card' },
+      h('h3', {}, 'Jetons'),
+      s.mcp_tokens.length ? s.mcp_tokens.map((t) => h('div', { class: 'row spread token-row' },
+        h('div', {}, h('strong', {}, t.name), h('div', { class: 'small muted' }, `créé le ${fmtDate(t.created)}`)),
+        h('button', { type: 'button', class: 'danger', onclick: async () => {
+          if (!await confirmBox('Révoquer ce jeton ?', `Les assistants qui utilisent « ${t.name} » perdront l’accès immédiatement.`, 'Révoquer')) return;
+          try { await api('DELETE', `/api/mcp/tokens/${t.id}`); if (S.newMcpToken && S.newMcpToken.token.id === t.id) S.newMcpToken = null; refreshSettings(); } catch (e) { toast(e.message); }
+        } }, 'Révoquer')))
+        : h('p', { class: 'muted' }, 'Aucun jeton : le serveur MCP refuse toutes les connexions.'),
+      h('div', { class: 'row' }, h('div', { style: 'flex:1' }, name), h('button', { type: 'button', class: 'primary', onclick: (e) => withBusy(e.target, async () => {
+        S.newMcpToken = await api('POST', '/api/mcp/tokens', { name: name.value });
+        await refreshSettings();
+      }) }, 'Créer un jeton'))),
+    h('div', { class: 'card' },
+      h('h3', {}, 'Claude (web, téléphone, Desktop)'),
+      h('ol', { class: 'steps' },
+        h('li', {}, 'Sur claude.ai : Paramètres → Connecteurs → Ajouter un connecteur personnalisé.'),
+        h('li', {}, 'Nom : Backupator. URL : l’adresse ci-dessus (en HTTPS, joignable depuis Internet).'),
+        h('li', {}, 'Connexion : « Aucune » (No sign-in), puis dans « En-têtes de requête » ajoutez :'),
+      ),
+      codeBlock(`Authorization: Bearer ${token}`),
+      h('div', { class: 'help' }, 'Ou choisissez « Clé API » envoyée comme « Authorization: Bearer » et collez seulement le jeton. Le connecteur ajouté sur le web est ensuite disponible dans l’application mobile et dans Claude Desktop.'),
+      h('h3', { style: 'margin-top:16px' }, 'Claude Code'),
+      codeBlock(`claude mcp add --transport http backupator ${url} --header "Authorization: Bearer ${token}"`),
+      h('h3', { style: 'margin-top:16px' }, 'Autres clients (fichier de configuration)'),
+      codeBlock(JSON.stringify({ mcpServers: { backupator: { command: 'npx', args: ['-y', 'mcp-remote', url, '--header', `Authorization: Bearer ${token}`] } } }, null, 2)),
+      h('div', { class: 'help' }, 'Les en-têtes X-API-Key et X-Auth-Token sont aussi acceptés. Le mot de passe facultatif de l’interface ne s’applique pas au MCP : le jeton suffit, gardez-le secret.')),
+  );
+}
+
 // ------------------------------------------------------------------------------------------------ tabs
 
 function switchTab(t) {
@@ -578,6 +636,7 @@ function render() {
   if (S.tab === 'restore') renderRestore();
   if (S.tab === 'keys') renderKeys();
   if (S.tab === 'accounts') renderAccounts();
+  if (S.tab === 'mcp') renderMcp();
 }
 
 document.addEventListener('DOMContentLoaded', async () => {

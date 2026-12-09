@@ -82,6 +82,24 @@ fn default_compression() -> i32 {
     6
 }
 
+/// A token for the MCP endpoint. Only a hash is stored: the token itself is shown once, when it is created.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct McpToken {
+    pub id: String,
+    pub name: String,
+    pub created: String,
+    /// BLAKE3 of the token, hex.
+    #[serde(skip_serializing_if = "String::is_empty", default)]
+    pub hash: String,
+}
+
+/// Tokens look like `bkp_` + 64 hex characters (256 bits).
+pub const MCP_TOKEN_PREFIX: &str = "bkp_";
+
+pub fn mcp_token_hash(token: &str) -> String {
+    blake3::hash(token.as_bytes()).to_hex().to_string()
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Settings {
     #[serde(default)]
@@ -90,11 +108,17 @@ pub struct Settings {
     pub jobs: Vec<Job>,
     #[serde(default)]
     pub keys: Vec<KeyMeta>,
+    #[serde(default)]
+    pub mcp_tokens: Vec<McpToken>,
 }
 
 pub struct Store {
     pub dir: PathBuf,
     settings: Mutex<Settings>,
+}
+
+pub fn constant_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 pub fn new_id() -> String {
@@ -184,6 +208,39 @@ impl Store {
         Ok(())
     }
 
+    // ----- MCP tokens
+
+    /// Create a token; returns its description and the token itself (shown once, never stored).
+    pub fn add_mcp_token(&self, name: &str) -> Result<(McpToken, String)> {
+        let secret = format!("{MCP_TOKEN_PREFIX}{}", hex::encode(crate::crypto::random_bytes::<32>()));
+        let name = if name.trim().is_empty() { "MCP".to_string() } else { name.trim().to_string() };
+        let t = McpToken { id: new_id(), name, created: chrono::Local::now().to_rfc3339(), hash: mcp_token_hash(&secret) };
+        self.update(|s| {
+            s.mcp_tokens.push(t.clone());
+            Ok(())
+        })?;
+        Ok((McpToken { hash: String::new(), ..t }, secret))
+    }
+
+    pub fn delete_mcp_token(&self, id: &str) -> Result<()> {
+        self.update(|s| {
+            let before = s.mcp_tokens.len();
+            s.mcp_tokens.retain(|t| t.id != id);
+            ensure!(s.mcp_tokens.len() < before, "MCP token not found");
+            Ok(())
+        })
+    }
+
+    /// The token matching `secret`, if any (compared through its hash, in constant time).
+    pub fn find_mcp_token(&self, secret: &str) -> Option<McpToken> {
+        if !secret.starts_with(MCP_TOKEN_PREFIX) {
+            return None;
+        }
+        let h = mcp_token_hash(secret);
+        let s = self.settings.lock().unwrap();
+        s.mcp_tokens.iter().find(|t| constant_eq(t.hash.as_bytes(), h.as_bytes())).cloned()
+    }
+
     // ----- repositories
 
     pub fn backend(&self, dest: &Destination) -> Result<Arc<dyn Backend>> {
@@ -265,6 +322,26 @@ mod tests {
         assert_eq!(again.get().keys[0].name, "Maison");
         assert!(s.load_key("zz").is_err());
         assert!(s.load_key("../x").is_err());
+    }
+
+    #[test]
+    fn mcp_tokens_are_stored_hashed_and_revocable() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::open(d.path()).unwrap();
+        let (t, secret) = s.add_mcp_token("Claude").unwrap();
+        assert!(secret.starts_with(MCP_TOKEN_PREFIX) && secret.len() == 4 + 64);
+        assert!(t.hash.is_empty(), "the hash is not handed out");
+        let saved = fs::read_to_string(d.path().join("settings.json")).unwrap();
+        assert!(!saved.contains(&secret[4..]), "the token itself is never stored");
+        assert_eq!(s.find_mcp_token(&secret).unwrap().id, t.id);
+        assert!(s.find_mcp_token("bkp_nope").is_none());
+        assert!(s.find_mcp_token(&secret[4..]).is_none());
+        // survives a restart, then revoked
+        let again = Store::open(d.path()).unwrap();
+        assert!(again.find_mcp_token(&secret).is_some());
+        again.delete_mcp_token(&t.id).unwrap();
+        assert!(again.find_mcp_token(&secret).is_none());
+        assert!(again.delete_mcp_token(&t.id).is_err());
     }
 
     #[test]

@@ -19,6 +19,7 @@ Set it up once in a small web app, forget it, and restore anywhere with nothing 
 [Encryption](#encryption) ·
 [Restore anywhere](#restore) ·
 [Reliability](#reliability-guarantees) ·
+[MCP / Claude](#manage-it-from-claude-mcp) ·
 [For contributors & agents](AGENTS.md)
 
 <img src="docs/screenshots/jobs.png" alt="Backupator: list of scheduled backups" width="860">
@@ -34,6 +35,7 @@ Set it up once in a small web app, forget it, and restore anywhere with nothing 
 | ⏯️ **Resumable, verified restores** | Interrupted? Run it again: it continues where it stopped, even inside a big file. Every file is checked against its hash before it gets its name. |
 | 🌍 **Restore anywhere** | Another NAS, a laptop, a fresh container: the key file and your pCloud login are all you need, from the web app or with one `docker run`. |
 | 🗓️ **Scheduled, many folders** | One backup per folder, each with its own schedule (daily, weekly, every N hours, any cron). Missed runs are caught up after downtime. |
+| 🤖 **Manage it from Claude (MCP)** | A built-in MCP server: ask Claude on your phone, on Desktop or in Claude Code to create a backup, run it, check it or restore it. Access with a revocable token sent in a header. |
 | 🧪 **Tested like it matters** | Interruptions at every step, corrupted data, wrong keys, random histories, a frozen format fixture, a real browser and the real container in CI. |
 
 ## Screenshots
@@ -106,6 +108,44 @@ Schedules are read in the container's `TZ` (set it, e.g. `Europe/Paris`).
 
 Optional password for the whole web app: `AUTH_USER` + `AUTH_PASSWORD` (otherwise keep it behind your VPN / reverse
 proxy; it can read everything you mounted).
+
+## Manage it from Claude (MCP)
+
+Backupator has an [MCP](https://modelcontextprotocol.io) server at **`/mcp`** (Streamable HTTP). Everything the web
+app can do is available as a tool, so Claude can manage your backups: *"back up `/sources/photos` to pCloud every night
+at 2:30"*, *"is everything up to date?"*, *"restore last week's version of `2024/holidays` into `/restore`"*.
+
+**1. Create a token:** in the **MCP** tab, *Créer un jeton*. It looks like `bkp_…` and is shown **once**. Create one per
+device or app; revoke it there at any time. Tokens are stored hashed and only open `/mcp`, never the web app.
+
+**2. Connect a client.** The token goes in a header: `Authorization: Bearer bkp_…` (also accepted: `X-API-Key: bkp_…`).
+
+| Client | How |
+| --- | --- |
+| **Claude on the web, mobile and Desktop** (custom connector) | *Settings → Connectors → Add custom connector*: URL `https://backup.example.com/mcp`, authentication *No sign-in* with the request header `Authorization: Bearer bkp_…` (or *API key* sent as `Authorization: Bearer`, then paste the token). The connector then works on every device of the account. |
+| **Claude Code** | `claude mcp add --transport http backupator https://backup.example.com/mcp --header "Authorization: Bearer bkp_…"` |
+| **Any stdio client** (`claude_desktop_config.json`, …) | `{"mcpServers": {"backupator": {"command": "npx", "args": ["-y", "mcp-remote", "https://backup.example.com/mcp", "--header", "Authorization: Bearer bkp_…"]}}}` |
+
+The MCP tab shows these snippets ready to copy, with your address and token.
+
+> [!IMPORTANT]
+> Claude's connectors (web, mobile, Desktop) are called **from Anthropic's servers**, so `/mcp` must be reachable from
+> the internet over **HTTPS** (a reverse proxy with a certificate, or a tunnel such as Cloudflare Tunnel or Tailscale
+> Funnel). Claude Code and `mcp-remote` run on your computer and can also use a LAN address. Expose only what you
+> need: `/mcp` needs no other path, and it rejects any request without a valid token.
+
+**Tools**
+
+| Area | Tools |
+| --- | --- |
+| Overview | `get_overview` (everything at once), `get_status`, `get_history`, `wait_until_idle` |
+| Backups | `create_job`, `update_job` (only the fields given), `delete_job` (the backed-up data stays), `run_backup`, `check_backup` (`deep` to decrypt everything), `cancel_task`, `test_destination`, `browse_folders` |
+| Versions & restore | `list_snapshots`, `browse_snapshot`, `restore` (a version, all or part of it, to any folder; resumes if interrupted) |
+| Keys | `create_key`, `import_key`, `export_key`, `delete_key` |
+| Providers & access | `add_pcloud_account`, `remove_pcloud_account`, `revoke_mcp_token` |
+
+Each tool says whether it is read-only or destructive, so clients can ask you before deleting anything. The tools use the
+same code as the web app: same checks, same queue, same history.
 
 ## Encryption
 
@@ -221,10 +261,10 @@ Settings survive restarts, updates and re-creating the container. **The backups 
    truncation, wrong key, swapped objects), backup ↔ restore reliability (above), the pCloud client against a fake
    pCloud server (login, uploads, downloads, errors, damaged transfers), the HTTP API, the scheduler.
 2. **End-to-end:** a real browser (Playwright) against the real binary: create a key, a backup, run it, browse a
-   version, restore it and compare.
+   version, restore it and compare; create, use and revoke an MCP token.
 3. **Container smoke test** ([`scripts/container-smoke.sh`](scripts/container-smoke.sh)) on the real image: backup through
    the API, no plaintext at the destination, settings survive restart and recreate, an unchanged folder uploads nothing,
-   restore through the API and through the CLI with only the key, a restore killed in the middle of a file resumes to an
+   restore through the API and through the CLI with only the key, MCP with a token, a restore killed in the middle of a file resumes to an
    identical result, deep check, wrong key and unwritable data folder are explained, optional password.
 4. **Image:** on the default branch, a new version (patch by default; put `[minor]` or `[major]` in the first line of
    the commit message, or run the workflow manually), a multi-arch image on ghcr.io tagged `latest`, `X.Y.Z`, `X.Y`, `X`,

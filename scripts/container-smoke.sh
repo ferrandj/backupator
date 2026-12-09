@@ -56,6 +56,15 @@ wait_idle
 ls "$WORK/backups/photos/snapshots" | grep -q . || fail "no snapshot written to the destination"
 if grep -rq "bonjour" "$WORK/backups"; then fail "plaintext found at the destination"; fi
 
+echo "== MCP: a token in a header gives an AI client the same control"
+MCP_TOKEN=$(api -X POST "http://127.0.0.1:$PORT/api/mcp/tokens" -d '{"name":"smoke"}' | json 'd["secret"]')
+mcp() { curl -sS -H "Authorization: Bearer $1" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' "http://127.0.0.1:$PORT/mcp" -d "$2"; }
+mcp "$MCP_TOKEN" '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"smoke","version":"1"}}}' \
+  | json 'd["result"]["serverInfo"]["name"]' | grep -q backupator || fail "MCP initialize"
+mcp "$MCP_TOKEN" '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_snapshots","arguments":{"job_id":"'"$JOB"'"}}}' \
+  | json 'd["result"]["isError"]' | grep -q False || fail "MCP list_snapshots"
+[ "$(curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer bkp_wrong' -H 'Content-Type: application/json' "http://127.0.0.1:$PORT/mcp" -d '{"jsonrpc":"2.0","id":1,"method":"ping"}')" = "401" ] || fail "MCP accepted a wrong token"
+
 echo "== restart the same container, then recreate it (like an update)"
 docker restart "$NAME" >/dev/null; wait_up
 [ "$(api "http://127.0.0.1:$PORT/api/settings" | json 'len(d["jobs"])')" = "1" ] || fail "job lost after restart"
