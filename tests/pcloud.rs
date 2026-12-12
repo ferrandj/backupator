@@ -151,3 +151,38 @@ fn restore_interrupted_by_pcloud_outage_resumes() {
     }
     assert_same_tree(&src, &target);
 }
+
+#[test]
+fn two_factor_login_with_a_code_a_recovery_code_or_an_sms() {
+    let (f, api) = fake_pcloud::start();
+    // the simple login explains instead of failing obscurely
+    let e = pcloud::login(Some(&api), fake_pcloud::TFA_USER, fake_pcloud::PASSWORD).unwrap_err().to_string();
+    assert!(e.contains("two-factor"), "{e}");
+    let ch = match pcloud::login_start(Some(&api), fake_pcloud::TFA_USER, fake_pcloud::PASSWORD).unwrap() {
+        pcloud::Login::NeedsCode(c) => c,
+        pcloud::Login::Done(_) => panic!("a code must be asked"),
+    };
+    assert_eq!(ch.method, pcloud::TfaMethod::Sent);
+    assert!(!ch.has_devices);
+    // wrong code: clear message, the same challenge can be used again
+    let e = pcloud::tfa_login(&ch, "000000", false).unwrap_err().to_string();
+    assert!(e.contains("incorrect security code"), "{e}");
+    // SMS
+    let phone = pcloud::tfa_send_code(&ch, true).unwrap();
+    assert_eq!(phone.as_deref(), Some("+33 6*****78"));
+    assert_eq!(f.sms_sent.load(Ordering::SeqCst), 1);
+    // spaces typed by the user are ignored
+    let c = pcloud::tfa_login(&ch, "123 456", false).unwrap();
+    assert_eq!(c.token, fake_pcloud::TOKEN);
+    assert_eq!(pcloud::account_info(&c).unwrap().0, fake_pcloud::USER);
+    // recovery code
+    let c = pcloud::tfa_login(&ch, fake_pcloud::TFA_RECOVERY, true).unwrap();
+    assert_eq!(c.token, fake_pcloud::TOKEN);
+    // an expired challenge
+    let mut old = ch.clone();
+    old.token = "expired".into();
+    let e = pcloud::tfa_login(&old, fake_pcloud::TFA_CODE, false).unwrap_err().to_string();
+    assert!(e.contains("expired"), "{e}");
+    // accounts without 2FA still log in directly with login_start
+    assert!(matches!(pcloud::login_start(Some(&api), fake_pcloud::USER, fake_pcloud::PASSWORD).unwrap(), pcloud::Login::Done(_)));
+}

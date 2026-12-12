@@ -1,7 +1,8 @@
 //! pCloud (https://docs.pcloud.com) over its HTTP JSON API.
 //!
 //! * Login: `POST userinfo` with e-mail and password inside TLS (never in a URL); only the resulting auth token is
-//!   stored, never the password. OAuth access tokens are accepted too.
+//!   stored, never the password. Two-factor accounts: `login` answers 2297 with a login token, then `tfa_login`
+//!   (or `tfa_loginwithrecoverycode`) with that token and the code, as pCloud's web app does. OAuth tokens work too.
 //! * Upload: `POST uploadfile` (multipart/form-data) with `nopartial=1` (an interrupted upload leaves nothing behind), then the size and the
 //!   checksum pCloud computed are compared with ours: a corrupted upload is detected and redone.
 //! * Download: `getfilelink` then a plain GET on one of the returned content hosts.
@@ -87,49 +88,163 @@ fn get_json(agent: &ureq::Agent, api: &str, method: &str, params: &[(&str, &str)
     parse(&body, what)
 }
 
-/// Log in with e-mail and password and return a reusable token. `api` = `None` tries the EU then the US region.
+/// A login waiting for its second factor (two-factor authentication). `token` is pCloud's short-lived login token
+/// (not an access token): it only lets the code be checked or sent again, and expires after a few minutes.
+#[derive(Clone, Debug)]
+pub struct TfaChallenge {
+    pub api: String,
+    pub token: String,
+    pub method: TfaMethod,
+    /// pCloud apps (phone, computer) logged into the account, which receive the code as a notification.
+    pub has_devices: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TfaMethod {
+    /// A code from an authenticator app (pCloud `tfatype` 2).
+    App,
+    /// A code sent by pCloud, as a notification on the logged-in devices or by SMS (`tfatype` 1).
+    Sent,
+}
+
+pub enum Login {
+    Done(Credentials),
+    NeedsCode(TfaChallenge),
+}
+
+fn post_form(api: &str, method: &str, form: &[(&str, &str)]) -> Result<Value> {
+    let agent = agent_for(api);
+    let mut resp = agent.post(&format!("{api}/{method}")).send_form(form.iter().copied()).with_context(|| format!("pCloud {method}: network error"))?;
+    let status = resp.status().as_u16();
+    let body = resp.body_mut().with_config().limit(1 << 20).read_to_string()?;
+    if status >= 400 {
+        bail!("pCloud {method}: HTTP {status}");
+    }
+    serde_json::from_str(&body).with_context(|| format!("pCloud returned an invalid answer to {method}"))
+}
+
+fn code_of(v: &Value) -> (i64, String) {
+    (v.get("result").and_then(Value::as_i64).unwrap_or(-1), v.get("error").and_then(Value::as_str).unwrap_or("unknown error").to_string())
+}
+
+fn challenge_from(api: &str, v: &Value) -> Option<TfaChallenge> {
+    let token = v.get("token").and_then(Value::as_str).filter(|t| !t.is_empty())?;
+    Some(TfaChallenge {
+        api: api.to_string(),
+        token: token.to_string(),
+        method: if v.get("tfatype").and_then(Value::as_i64) == Some(2) { TfaMethod::App } else { TfaMethod::Sent },
+        has_devices: v.get("hasdevices").and_then(Value::as_bool).unwrap_or(false),
+    })
+}
+
+fn login_one(api: &str, username: &str, password: &str) -> Result<Login> {
+    let v = post_form(api, "userinfo", &[("getauth", "1"), ("logout", "1"), ("username", username), ("password", password)])?;
+    match code_of(&v) {
+        (0, _) => {
+            let token = v.get("auth").and_then(Value::as_str).context("pCloud: no auth token returned")?;
+            return Ok(Login::Done(Credentials { api: api.to_string(), token: token.to_string(), kind: TokenKind::Auth }));
+        }
+        (2000, _) => bail!(Permanent("pCloud: wrong e-mail or password (or the account is in the other region)".into())),
+        (4000, _) => bail!(Permanent("pCloud: too many login attempts from this address, wait a while".into())),
+        // two-factor authentication: `userinfo` only says a code is needed ("1022 Please provide 'code'"); the
+        // `login` method, as pCloud's own web app uses it, answers 2297 with the login token the code goes with
+        (1022 | 2297, _) => {
+            if let Some(c) = challenge_from(api, &v) {
+                return Ok(Login::NeedsCode(c));
+            }
+        }
+        (code, msg) => bail!(Permanent(format!("pCloud refused the login ({code} {msg})"))),
+    }
+    let v = post_form(api, "login", &[("username", username), ("password", password), ("deviceid", "backupator"), ("logout", "1")])?;
+    match code_of(&v) {
+        (0, _) => {
+            let token = v.get("auth").and_then(Value::as_str).context("pCloud: no auth token returned")?;
+            Ok(Login::Done(Credentials { api: api.to_string(), token: token.to_string(), kind: TokenKind::Auth }))
+        }
+        (_, _) if challenge_from(api, &v).is_some() => Ok(Login::NeedsCode(challenge_from(api, &v).unwrap())),
+        (code, msg) => bail!(Permanent(format!("pCloud asks for a two-factor code but did not start the check ({code} {msg})"))),
+    }
+}
+
+/// Log in with e-mail and password. `api` = `None` tries the EU then the US region. Accounts with two-factor
+/// authentication answer [`Login::NeedsCode`]: finish with [`tfa_login`].
 ///
 /// The password is sent once, in the body of a POST inside TLS (never in a URL, never stored); only the token pCloud
 /// returns is kept. pCloud's "digest" login is documented but answers "1000 Log in required" for every account, even
 /// unknown ones, so it is not used.
-pub fn login(api: Option<&str>, username: &str, password: &str) -> Result<Credentials> {
+pub fn login_start(api: Option<&str>, username: &str, password: &str) -> Result<Login> {
     let candidates: Vec<&str> = match api {
         Some(a) => vec![a],
         None => vec![API_EU, API_US],
     };
     let mut first_err = None;
     for api in candidates {
-        let agent = agent_for(api);
-        let res = (|| -> Result<Credentials> {
-            let mut resp = agent
-                .post(&format!("{api}/userinfo"))
-                .send_form([("getauth", "1"), ("logout", "1"), ("username", username), ("password", password)])
-                .context("pCloud login: network error")?;
-            let status = resp.status().as_u16();
-            let body = resp.body_mut().with_config().limit(1 << 20).read_to_string()?;
-            if status >= 400 {
-                bail!("pCloud login: HTTP {status}");
-            }
-            let v: Value = serde_json::from_str(&body).context("pCloud returned an invalid answer to the login")?;
-            match v.get("result").and_then(Value::as_i64).unwrap_or(-1) {
-                0 => {}
-                2000 => bail!(Permanent("pCloud: wrong e-mail or password (or the account is in the other region)".into())),
-                4000 => bail!(Permanent("pCloud: too many login attempts from this address, wait a while".into())),
-                code => {
-                    let msg = v.get("error").and_then(Value::as_str).unwrap_or("unknown error");
-                    bail!(Permanent(format!("pCloud refused the login ({code} {msg}). With two-factor authentication, use an OAuth access token instead")))
-                }
-            }
-            let token = v.get("auth").and_then(Value::as_str).context("pCloud: no auth token returned")?;
-            Ok(Credentials { api: api.to_string(), token: token.to_string(), kind: TokenKind::Auth })
-        })();
-        match res {
-            Ok(c) => return Ok(c),
+        match login_one(api, username, password) {
+            Ok(l) => return Ok(l),
             // keep the first error: with automatic region, the EU answer is as meaningful as the US one
             Err(e) => first_err = first_err.or(Some(e)),
         }
     }
     Err(first_err.unwrap_or_else(|| anyhow!("login failed")))
+}
+
+/// [`login_start`] for accounts without two-factor authentication.
+pub fn login(api: Option<&str>, username: &str, password: &str) -> Result<Credentials> {
+    match login_start(api, username, password)? {
+        Login::Done(c) => Ok(c),
+        Login::NeedsCode(_) => {
+            bail!(Permanent("this pCloud account uses two-factor authentication: connect it from the web app (it asks for the code)".into()))
+        }
+    }
+}
+
+fn tfa_error(code: i64, msg: &str) -> anyhow::Error {
+    match code {
+        2012 | 1022 => Permanent("pCloud: incorrect security code".into()).into(),
+        2064 | 2000 | 1000 => Permanent("pCloud: the code request expired, log in again".into()).into(),
+        4000 => Permanent("pCloud: too many attempts, wait a while".into()).into(),
+        _ => Permanent(format!("pCloud refused the code ({code} {msg})")).into(),
+    }
+}
+
+/// Finish a two-factor login with the 6-digit code (authenticator app, notification or SMS) or, with `recovery`, one
+/// of the account's 8-character recovery codes.
+pub fn tfa_login(c: &TfaChallenge, code: &str, recovery: bool) -> Result<Credentials> {
+    let code: String = code.chars().filter(|ch| !ch.is_whitespace() && *ch != '-').collect();
+    ensure_code(&code)?;
+    let method = if recovery { "tfa_loginwithrecoverycode" } else { "tfa_login" };
+    let v = post_form(&c.api, method, &[("token", c.token.as_str()), ("code", code.as_str()), ("trustdevice", "0")])?;
+    match code_of(&v) {
+        (0, _) => {
+            let token = v.get("auth").and_then(Value::as_str).context("pCloud: no auth token returned")?;
+            Ok(Credentials { api: c.api.clone(), token: token.to_string(), kind: TokenKind::Auth })
+        }
+        (code, msg) => Err(tfa_error(code, &msg)),
+    }
+}
+
+fn ensure_code(code: &str) -> Result<()> {
+    if code.is_empty() || code.len() > 16 || !code.chars().all(|c| c.is_ascii_alphanumeric()) {
+        bail!(Permanent("enter the security code".into()));
+    }
+    Ok(())
+}
+
+/// Ask pCloud to send the code again: by SMS (returns the masked phone number) or as a notification to the pCloud apps.
+pub fn tfa_send_code(c: &TfaChallenge, sms: bool) -> Result<Option<String>> {
+    let method = if sms { "tfa_sendcodeviasms" } else { "tfa_sendcodeviasysnotification" };
+    let v = post_form(&c.api, method, &[("token", c.token.as_str())])?;
+    match code_of(&v) {
+        (0, _) => Ok(v.get("phonedata").map(|p| {
+            format!(
+                "+{} {}",
+                p.get("countrycode").map(|x| x.to_string().trim_matches('"').to_string()).unwrap_or_default(),
+                p.get("msisdn").and_then(Value::as_str).unwrap_or("")
+            )
+        })),
+        (code, msg) => Err(tfa_error(code, &msg)),
+    }
 }
 
 /// Account information (e-mail, quota), also a cheap way to validate a token.

@@ -68,7 +68,11 @@ Change the Dockerfile, the entrypoint or anything about `/data` → run the cont
 - Never skip, ignore or loosen a test to get CI green.
 - The pCloud client is tested against the fake server in `tests/common/mod.rs`. It mirrors how the **real** pCloud
   behaves, which differs from its documentation: the digest login always answers `1000 Log in required`, and a `PUT`
-  upload never gets an answer. Login is `POST userinfo` (form body), upload is `POST uploadfile` (multipart). Check any
+  upload never gets an answer. Login is `POST userinfo` (form body), upload is `POST uploadfile` (multipart).
+  Two-factor accounts: `userinfo` answers `1022` without a token, so the client calls `POST login`, which answers
+  `2297` with `token`, `tfatype` (2 = authenticator app) and `hasdevices`; the code goes to `tfa_login` (or
+  `tfa_loginwithrecoverycode`) with `token` + `code`; `tfa_sendcodeviasms` / `tfa_sendcodeviasysnotification` resend it.
+  This mirrors pCloud's own web app (undocumented API). Check any
   new call against the real API (with a fake token, wrong credentials give 2000, an unknown method gives HTTP 404)
   and keep the fake faithful.
 

@@ -351,6 +351,44 @@ fn pcloud_account_and_backup_through_the_api() {
 }
 
 #[test]
+fn pcloud_account_with_two_factor_authentication() {
+    let (f, api) = fake_pcloud::start();
+    let t = tempfile::tempdir().unwrap();
+    let app = start(&t.path().join("data"), None);
+    let r = app.ok(
+        "POST",
+        "/api/accounts/pcloud",
+        Some(json!({"region": api, "username": fake_pcloud::TFA_USER, "password": fake_pcloud::PASSWORD, "name": "perso"})),
+    );
+    let ch = r["tfa"]["challenge"].as_str().unwrap().to_string();
+    assert_eq!(r["tfa"]["method"], "sent");
+    // no pCloud app to notify: the code was sent by SMS right away, and the number is shown masked
+    assert_eq!(r["tfa"]["phone"], "+33 6*****78");
+    assert_eq!(f.sms_sent.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(app.ok("GET", "/api/settings", None)["accounts"].as_array().unwrap().is_empty(), "nothing saved before the code");
+    // wrong code: refused, can try again
+    assert!(app.err("POST", "/api/accounts/pcloud/tfa", Some(json!({"challenge": ch, "code": "000000"}))).contains("incorrect security code"));
+    // send again, by SMS
+    assert_eq!(app.ok("POST", "/api/accounts/pcloud/tfa/send", Some(json!({"challenge": ch, "via": "sms"})))["phone"], "+33 6*****78");
+    assert!(app.err("POST", "/api/accounts/pcloud/tfa/send", Some(json!({"challenge": ch, "via": "pigeon"}))).contains("via"));
+    let acc = app.ok("POST", "/api/accounts/pcloud/tfa", Some(json!({"challenge": ch, "code": fake_pcloud::TFA_CODE})));
+    assert_eq!(acc["account"]["name"], "perso");
+    assert_eq!(app.ok("GET", "/api/settings", None)["accounts"].as_array().unwrap().len(), 1);
+    // the challenge is used up; unknown challenges are explained
+    assert!(app.err("POST", "/api/accounts/pcloud/tfa", Some(json!({"challenge": ch, "code": fake_pcloud::TFA_CODE}))).contains("expired"));
+    // recovery code path
+    let ch2 = app.ok("POST", "/api/accounts/pcloud", Some(json!({"region": api, "username": fake_pcloud::TFA_USER, "password": fake_pcloud::PASSWORD})))["tfa"]
+        ["challenge"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    app.ok("POST", "/api/accounts/pcloud/tfa", Some(json!({"challenge": ch2, "code": fake_pcloud::TFA_RECOVERY, "recovery": true})));
+    assert_eq!(app.ok("GET", "/api/settings", None)["accounts"].as_array().unwrap().len(), 2);
+    let saved = std::fs::read_to_string(t.path().join("data/settings.json")).unwrap();
+    assert!(!saved.contains(fake_pcloud::PASSWORD) && !saved.contains("tfa-login-token"));
+}
+
+#[test]
 fn browse_folders() {
     let t = tempfile::tempdir().unwrap();
     let app = start(&t.path().join("data"), None);

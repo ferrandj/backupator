@@ -296,6 +296,11 @@ pub mod fake_pcloud {
     pub const USER: &str = "User@Example.com";
     pub const PASSWORD: &str = "p4ssw0rd!";
     pub const TOKEN: &str = "fake-auth-token";
+    /// An account with two-factor authentication (code by SMS).
+    pub const TFA_USER: &str = "tfa@example.com";
+    pub const TFA_CODE: &str = "123456";
+    pub const TFA_RECOVERY: &str = "rec0very9";
+    const TFA_LOGIN_TOKEN: &str = "tfa-login-token";
 
     #[derive(Default)]
     pub struct Fake {
@@ -318,6 +323,8 @@ pub mod fake_pcloud {
         pub digests: Mutex<HashMap<String, ()>>,
         pub logins: AtomicU64,
         pub password_in_url: AtomicU64,
+        pub sms_sent: AtomicU64,
+        pub notifications_sent: AtomicU64,
     }
 
     fn take(c: &AtomicU32) -> bool {
@@ -435,8 +442,44 @@ pub mod fake_pcloud {
         }
         match (q.get("username"), q.get("password")) {
             (Some(u), Some(p)) if u.to_lowercase() == USER.to_lowercase() && p == PASSWORD => ok(json!({"auth": TOKEN, "email": USER})),
+            // like the real pCloud: userinfo only says a code is needed, without the token to send it with
+            (Some(u), Some(p)) if u == TFA_USER && p == PASSWORD => err(1022, "Please provide 'code'."),
             (Some(_), Some(_)) => err(2000, "Log in failed."),
             _ => err(1000, "Log in required."),
+        }
+    }
+
+    /// `POST login` (what pCloud's web app uses): for a two-factor account, 2297 with the login token.
+    async fn login_method(State(f): State<Arc<Fake>>, axum::extract::Form(q): axum::extract::Form<HashMap<String, String>>) -> Response {
+        f.logins.fetch_add(1, Ordering::SeqCst);
+        match (q.get("username").map(String::as_str), q.get("password").map(String::as_str)) {
+            (Some(TFA_USER), Some(PASSWORD)) => {
+                axum::Json(json!({"result": 2297, "error": "Two-factor authentication required.", "token": TFA_LOGIN_TOKEN, "tfatype": 1, "hasdevices": false}))
+                    .into_response()
+            }
+            (Some(u), Some(p)) if u.to_lowercase() == USER.to_lowercase() && p == PASSWORD => ok(json!({"auth": TOKEN, "email": USER})),
+            _ => err(2000, "Log in failed."),
+        }
+    }
+
+    async fn tfa(State(f): State<Arc<Fake>>, AxPath(method): AxPath<String>, axum::extract::Form(q): axum::extract::Form<HashMap<String, String>>) -> Response {
+        if q.get("token").map(String::as_str) != Some(TFA_LOGIN_TOKEN) {
+            return err(2064, "Session expired.");
+        }
+        let code = q.get("code").map(String::as_str);
+        match method.as_str() {
+            "tfa_login" if code == Some(TFA_CODE) => ok(json!({"auth": TOKEN, "email": TFA_USER})),
+            "tfa_loginwithrecoverycode" if code == Some(TFA_RECOVERY) => ok(json!({"auth": TOKEN, "email": TFA_USER})),
+            "tfa_login" | "tfa_loginwithrecoverycode" => err(2012, "Invalid 'code' provided."),
+            "tfa_sendcodeviasms" => {
+                f.sms_sent.fetch_add(1, Ordering::SeqCst);
+                ok(json!({"phonedata": {"countrycode": 33, "msisdn": "6*****78"}}))
+            }
+            "tfa_sendcodeviasysnotification" => {
+                f.notifications_sent.fetch_add(1, Ordering::SeqCst);
+                ok(json!({"devices": []}))
+            }
+            _ => err(2001, "Invalid method"),
         }
     }
 
@@ -512,7 +555,8 @@ pub mod fake_pcloud {
                     .route("/uploadfile", post(upload))
                     .route("/dl/{*path}", get(download))
                     .route("/userinfo", get(userinfo_get).post(login_post))
-                    .route("/{method}", get(api))
+                    .route("/login", post(login_method))
+                    .route("/{method}", get(api).post(tfa))
                     .layer(axum::extract::DefaultBodyLimit::max(256 << 20))
                     .with_state(f2.clone());
                 let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

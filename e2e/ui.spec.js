@@ -46,9 +46,62 @@ function hashTree(root) {
   return out;
 }
 
+// A tiny pCloud for the two-factor login screens (the Rust tests cover the protocol in depth).
+function miniPcloud() {
+  const http = require('http');
+  const seen = { sms: 0 };
+  const srv = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (d) => { body += d; });
+    req.on('end', () => {
+      const q = Object.fromEntries(new URLSearchParams(body || req.url.split('?')[1] || ''));
+      const method = req.url.split('?')[0].slice(1);
+      const send = (v) => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(v)); };
+      if (method === 'userinfo' && q.auth === 'tok') return send({ result: 0, email: 'tfa@example.com', quota: 10e9, usedquota: 1e9 });
+      if (method === 'userinfo') return send({ result: 1022, error: "Please provide 'code'." });
+      if (method === 'login') return send({ result: 2297, token: 'login-tok', tfatype: 1, hasdevices: true });
+      if (method === 'tfa_sendcodeviasms') { seen.sms++; return send({ result: 0, phonedata: { countrycode: 33, msisdn: '6*****78' } }); }
+      if (method === 'tfa_login') return send(q.code === '654321' ? { result: 0, auth: 'tok' } : { result: 2012, error: 'Invalid code' });
+      return send({ result: 2001, error: 'Invalid method' });
+    });
+  });
+  return new Promise((r) => srv.listen(0, '127.0.0.1', () => r({ srv, seen, url: `http://127.0.0.1:${srv.address().port}` })));
+}
+
 test.describe('Backupator UI', () => {
   let app;
   test.afterEach(() => { if (app) app.proc.kill(); });
+
+  test('pCloud with two-factor authentication: code step, SMS, wrong then right code', async ({ page }) => {
+    const pc = await miniPcloud();
+    app = await startApp();
+    try {
+      await page.goto(app.base);
+      await page.getByRole('button', { name: 'Providers' }).click();
+      await page.locator('.provider[data-provider="pcloud"]').click();
+      const dialog = page.locator('#dialog');
+      // point the form at the mini server (the region list only offers the real ones)
+      await dialog.locator('select').evaluate((sel, url) => { const o = document.createElement('option'); o.value = url; o.textContent = 'test'; sel.append(o); sel.value = url; }, pc.url);
+      await dialog.getByPlaceholder('e-mail du compte pCloud').fill('tfa@example.com');
+      await dialog.locator('input[type=password]').fill('secret');
+      await dialog.getByRole('button', { name: 'Se connecter' }).click();
+      await expect(dialog.getByRole('heading', { name: 'Double authentification pCloud' })).toBeVisible();
+      await expect(dialog).toContainText('notification');
+      await dialog.getByRole('button', { name: 'Recevoir par SMS' }).click();
+      await expect(dialog).toContainText('+33 6*****78');
+      expect(pc.seen.sms).toBe(1);
+      const code = dialog.getByPlaceholder('123456');
+      await code.fill('111111');
+      await dialog.getByRole('button', { name: 'Valider' }).click();
+      await expect(page.locator('#toast')).toContainText('incorrect security code');
+      await code.fill('654 321');
+      await dialog.getByRole('button', { name: 'Valider' }).click();
+      await expect(dialog).toBeHidden();
+      await expect(page.locator('#tab-accounts')).toContainText('tfa@example.com');
+    } finally {
+      pc.srv.close();
+    }
+  });
 
   test('MCP tab: create a token, use it, revoke it', async ({ page }) => {
     app = await startApp();

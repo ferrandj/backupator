@@ -85,7 +85,8 @@ tests (see [Releases & CI](#releases--ci)).
    1. **Clés** → *Créer une clé*, then **download it** (*Télécharger*) and keep it **off the NAS** (password manager,
       USB stick in a drawer, printed). Without this file nobody, including you, can read the backups.
    2. **Providers** → click the pCloud logo and connect your account (e-mail + password, region EU or US). The password is not stored: pCloud returns an
-      access token, which is kept in `/data`. Accounts with two-factor authentication: paste an OAuth access token instead.
+      access token, which is kept in `/data`. Two-factor authentication is supported: the next screen asks for the code
+      (authenticator app, pCloud notification or SMS, or a recovery code).
    3. **Sauvegardes** → *Nouvelle sauvegarde*: a folder (`/sources/photo`), a pCloud folder (`/Backupator/Photos`),
       the key, and a schedule (every day at 02:30, every week, every N hours, or any cron expression). Create as many
       backups as you have folders; several can share a key and a pCloud account.

@@ -29,11 +29,20 @@ pub struct AppState {
     pub version: String,
     pub auth: Option<(String, String)>,
     tree_cache: Mutex<Option<(String, Arc<Tree>)>>,
+    /// pCloud logins waiting for their two-factor code: id → (started, name of the account, challenge). Memory only.
+    tfa: Mutex<HashMap<String, (std::time::Instant, String, pcloud::TfaChallenge)>>,
 }
 
 impl AppState {
     pub fn new(store: Arc<Store>, runner: Arc<Runner>, version: String, auth: Option<(String, String)>) -> Arc<Self> {
-        Arc::new(Self { store, runner, version, auth, tree_cache: Mutex::new(None) })
+        Arc::new(Self { store, runner, version, auth, tree_cache: Mutex::new(None), tfa: Mutex::new(HashMap::new()) })
+    }
+
+    fn tfa_challenge(&self, id: &str) -> anyhow::Result<(String, pcloud::TfaChallenge)> {
+        let mut m = self.tfa.lock().unwrap();
+        m.retain(|_, (t, _, _)| t.elapsed() < std::time::Duration::from_secs(15 * 60));
+        let (_, name, c) = m.get(id).ok_or_else(|| anyhow!("this login expired: start again with the e-mail and password"))?;
+        Ok((name.clone(), c.clone()))
     }
 }
 
@@ -77,6 +86,8 @@ fn api_routes() -> Router<Arc<AppState>> {
         .route("/api/history", get(history))
         .route("/api/browse", get(browse))
         .route("/api/accounts/pcloud", post(add_pcloud))
+        .route("/api/accounts/pcloud/tfa", post(pcloud_tfa_code))
+        .route("/api/accounts/pcloud/tfa/send", post(pcloud_tfa_send))
         .route("/api/accounts/{id}", delete(delete_account))
         .route("/api/keys", post(generate_key))
         .route("/api/keys/import", post(import_key))
@@ -234,8 +245,28 @@ struct PcloudLogin {
     token: String,
 }
 
+fn save_pcloud_account(store: &Store, name: &str, creds: pcloud::Credentials) -> anyhow::Result<Value> {
+    let (email, used, quota) = pcloud::account_info(&creds)?;
+    let a = Account {
+        id: new_id(),
+        name: if name.trim().is_empty() { email.clone() } else { name.trim().to_string() },
+        api: creds.api,
+        token: creds.token,
+        token_kind: creds.kind,
+        email,
+        added: chrono::Local::now().to_rfc3339(),
+    };
+    let view = account_view(&a);
+    store.update(|s| {
+        s.accounts.push(a);
+        Ok(())
+    })?;
+    Ok(json!({ "account": view, "used": used, "quota": quota }))
+}
+
 async fn add_pcloud(State(st): S, Json(b): Json<PcloudLogin>) -> ApiResult {
     let store = st.store.clone();
+    let st2 = st.clone();
     let v = blocking(move || {
         let api = match b.region.as_str() {
             "eu" => Some(API_EU.to_string()),
@@ -249,24 +280,66 @@ async fn add_pcloud(State(st): S, Json(b): Json<PcloudLogin>) -> ApiResult {
             pcloud::Credentials { api, token: b.token.trim().to_string(), kind: TokenKind::Oauth }
         } else {
             ensure!(!b.username.trim().is_empty() && !b.password.is_empty(), "e-mail and password are required");
-            pcloud::login(api.as_deref(), b.username.trim(), &b.password)?
+            match pcloud::login_start(api.as_deref(), b.username.trim(), &b.password)? {
+                pcloud::Login::Done(c) => c,
+                pcloud::Login::NeedsCode(c) => {
+                    // a code sent by pCloud with no pCloud app to notify: it goes by SMS, ask for it now
+                    let mut phone = None;
+                    if c.method == pcloud::TfaMethod::Sent && !c.has_devices {
+                        phone = pcloud::tfa_send_code(&c, true).ok().flatten();
+                    }
+                    let id = new_id();
+                    let (method, devices) = (c.method, c.has_devices);
+                    st2.tfa.lock().unwrap().insert(id.clone(), (std::time::Instant::now(), b.name.clone(), c));
+                    return Ok(json!({ "tfa": { "challenge": id, "method": method, "has_devices": devices, "phone": phone } }));
+                }
+            }
         };
-        let (email, used, quota) = pcloud::account_info(&creds)?;
-        let a = Account {
-            id: new_id(),
-            name: if b.name.trim().is_empty() { email.clone() } else { b.name.trim().to_string() },
-            api: creds.api,
-            token: creds.token,
-            token_kind: creds.kind,
-            email,
-            added: chrono::Local::now().to_rfc3339(),
+        save_pcloud_account(&store, &b.name, creds)
+    })
+    .await?;
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct TfaCode {
+    challenge: String,
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    recovery: bool,
+}
+
+async fn pcloud_tfa_code(State(st): S, Json(b): Json<TfaCode>) -> ApiResult {
+    let st2 = st.clone();
+    let v = blocking(move || {
+        let (name, c) = st2.tfa_challenge(&b.challenge)?;
+        let creds = pcloud::tfa_login(&c, &b.code, b.recovery)?;
+        st2.tfa.lock().unwrap().remove(&b.challenge);
+        save_pcloud_account(&st2.store, &name, creds)
+    })
+    .await?;
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct TfaSend {
+    challenge: String,
+    /// "sms" or "notification"
+    via: String,
+}
+
+async fn pcloud_tfa_send(State(st): S, Json(b): Json<TfaSend>) -> ApiResult {
+    let st2 = st.clone();
+    let v = blocking(move || {
+        let (_, c) = st2.tfa_challenge(&b.challenge)?;
+        let sms = match b.via.as_str() {
+            "sms" => true,
+            "notification" => false,
+            _ => bail!("via must be \"sms\" or \"notification\""),
         };
-        let view = account_view(&a);
-        store.update(|s| {
-            s.accounts.push(a);
-            Ok(())
-        })?;
-        Ok(json!({ "account": view, "used": used, "quota": quota }))
+        let phone = pcloud::tfa_send_code(&c, sms)?;
+        Ok(json!({ "sent": b.via, "phone": phone }))
     })
     .await?;
     Ok(Json(v))

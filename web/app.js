@@ -527,9 +527,14 @@ function connectPcloud() {
     pass: h('input', { type: 'password', autocomplete: 'current-password' }),
     token: h('input', { type: 'text', placeholder: 'facultatif : jeton OAuth au lieu du mot de passe' }),
   };
+  const connected = (r) => {
+    closeDialog();
+    toast(`Connecté : ${r.account.email} (${fmtBytes(r.used)} utilisés sur ${fmtBytes(r.quota)})`);
+    refreshSettings();
+  };
   openDialog('Connecter pCloud', h('div', {},
     h('div', { class: 'row provider-head' }, h('img', { src: '/pcloud.svg', alt: '', class: 'provider-logo' }),
-      h('div', { class: 'help' }, 'Le mot de passe n’est jamais enregistré : il est envoyé une seule fois à pCloud dans une connexion chiffrée (TLS), et seul le jeton de session obtenu est conservé dans /data. Les comptes avec double authentification doivent utiliser un jeton OAuth.')),
+      h('div', { class: 'help' }, 'Le mot de passe n’est jamais enregistré : il est envoyé une seule fois à pCloud dans une connexion chiffrée (TLS), et seul le jeton de session obtenu est conservé dans /data. Double authentification : le code vous sera demandé à l’étape suivante.')),
     h('div', { class: 'grid2' }, h('div', {}, h('label', {}, 'E-mail'), f.user), h('div', {}, h('label', {}, 'Mot de passe'), f.pass)),
     h('div', { class: 'grid2' }, h('div', {}, h('label', {}, 'Région du compte'), f.region), h('div', {}, h('label', {}, 'Nom'), f.name)),
     h('label', {}, 'Jeton OAuth'), f.token), [
@@ -537,12 +542,44 @@ function connectPcloud() {
     h('button', { type: 'button', class: 'primary', onclick: (e) => withBusy(e.target, async () => {
       const r = await api('POST', '/api/accounts/pcloud', { name: f.name.value, region: f.region.value, username: f.user.value, password: f.pass.value, token: f.token.value });
       f.pass.value = '';
-      closeDialog();
-      toast(`Connecté : ${r.account.email} (${fmtBytes(r.used)} utilisés sur ${fmtBytes(r.quota)})`);
-      refreshSettings();
+      if (r.tfa) pcloudCode(r.tfa); else connected(r);
     }) }, 'Se connecter'),
   ]);
   f.user.focus();
+
+  function pcloudCode(tfa) {
+    const code = h('input', { type: 'text', inputmode: 'numeric', autocomplete: 'one-time-code', placeholder: '123456', class: 'code-input' });
+    const recovery = h('input', { type: 'checkbox' });
+    const info = h('div', { class: 'help' });
+    const explain = (phone) => {
+      info.textContent = tfa.method === 'app'
+        ? 'Entrez le code à 6 chiffres affiché par votre application d’authentification.'
+        : phone ? `pCloud vous a envoyé un code par SMS au ${phone}.`
+          : tfa.has_devices ? 'pCloud vous a envoyé un code en notification sur vos appareils connectés (application pCloud).'
+            : 'Entrez le code que pCloud vous a envoyé.';
+    };
+    explain(tfa.phone);
+    const send = (via) => async (e) => withBusy(e.target, async () => {
+      const r = await api('POST', '/api/accounts/pcloud/tfa/send', { challenge: tfa.challenge, via });
+      if (r.phone) explain(r.phone); else toast('Code renvoyé.');
+      code.focus();
+    });
+    const submit = (e) => withBusy(e.target, async () => {
+      connected(await api('POST', '/api/accounts/pcloud/tfa', { challenge: tfa.challenge, code: code.value, recovery: recovery.checked }));
+    });
+    code.addEventListener('keydown', (e) => { if (e.key === 'Enter') submit({ target: e.target }); });
+    openDialog('Double authentification pCloud', h('div', {},
+      h('div', { class: 'row provider-head' }, h('img', { src: '/pcloud.svg', alt: '', class: 'provider-logo' }), info),
+      h('label', {}, 'Code de sécurité'), code,
+      h('label', { class: 'inline' }, recovery, ' C’est un code de récupération (8 caractères)'),
+      tfa.method === 'app' ? null : h('div', { class: 'row' },
+        h('button', { type: 'button', class: 'small-btn', onclick: send('sms') }, 'Recevoir par SMS'),
+        tfa.has_devices ? h('button', { type: 'button', class: 'small-btn', onclick: send('notification') }, 'Renvoyer la notification') : null)), [
+      h('button', { type: 'button', onclick: closeDialog }, 'Annuler'),
+      h('button', { type: 'button', class: 'primary', onclick: submit }, 'Valider'),
+    ]);
+    code.focus();
+  }
 }
 
 // ------------------------------------------------------------------------------------------------ history

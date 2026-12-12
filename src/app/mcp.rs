@@ -398,7 +398,7 @@ pub fn tools() -> Vec<Value> {
         tool(
             "add_pcloud_account",
             "Connect pCloud",
-            "Connect a pCloud account with e-mail and password (only the session token pCloud returns is kept) or with an OAuth access token.",
+            "Connect a pCloud account with e-mail and password (only the session token pCloud returns is kept) or with an OAuth access token. If the account uses two-factor authentication, the answer is {tfa: {challenge, method, phone}} and nothing is saved yet: method \"app\" = code from the user's authenticator app; \"sent\" = code sent by pCloud as a notification to their pCloud apps or by SMS (phone shows where). Ask the user for the code, then call confirm_pcloud_code.",
             obj(
                 json!({
                     "username": s("e-mail of the account"),
@@ -408,6 +408,35 @@ pub fn tools() -> Vec<Value> {
                     "name": s("name shown in the app"),
                 }),
                 &[],
+            ),
+            false,
+            false,
+        ),
+        tool(
+            "confirm_pcloud_code",
+            "Finish a pCloud two-factor login",
+            "Second step of add_pcloud_account for an account with two-factor authentication: the 6-digit code the user received or sees in their authenticator app (or, with recovery, one of their recovery codes). The account is saved on success. A wrong code can be retried; the challenge expires after 15 minutes.",
+            obj(
+                json!({
+                    "challenge": s("tfa.challenge returned by add_pcloud_account"),
+                    "code": s("the security code given by the user"),
+                    "recovery": {"type": "boolean", "description": "the code is a recovery code (default false)"},
+                }),
+                &["challenge", "code"],
+            ),
+            false,
+            false,
+        ),
+        tool(
+            "send_pcloud_code",
+            "Send the pCloud code again",
+            "Ask pCloud to send the two-factor code again, by SMS or as a notification to the user's pCloud apps.",
+            obj(
+                json!({
+                    "challenge": s("tfa.challenge returned by add_pcloud_account"),
+                    "via": {"type": "string", "enum": ["sms", "notification"], "description": "how to send it"},
+                }),
+                &["challenge", "via"],
             ),
             false,
             false,
@@ -543,6 +572,8 @@ async fn call_tool(m: &Mcp, name: &str, a: &Value) -> Result<Value, String> {
         }
         "delete_key" => api(m, M::DELETE, &format!("/api/keys/{}", enc(arg_str(a, "key_id")?)), None).await,
         "add_pcloud_account" => api(m, M::POST, "/api/accounts/pcloud", Some(a.clone())).await,
+        "confirm_pcloud_code" => api(m, M::POST, "/api/accounts/pcloud/tfa", Some(a.clone())).await,
+        "send_pcloud_code" => api(m, M::POST, "/api/accounts/pcloud/tfa/send", Some(a.clone())).await,
         "remove_pcloud_account" => api(m, M::DELETE, &format!("/api/accounts/{}", enc(arg_str(a, "account_id")?)), None).await,
         "revoke_mcp_token" => api(m, M::DELETE, &format!("/api/mcp/tokens/{}", enc(arg_str(a, "token_id")?)), None).await,
         other => Err(format!("unknown tool {other}")),
