@@ -3,6 +3,7 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use backupator::app::{runner::Runner, schedule, server, store::Store};
+use backupator::backend::gdrive::{self, GDrive};
 use backupator::backend::local::LocalBackend;
 use backupator::backend::pcloud::{self, Credentials, PCloud, TokenKind};
 use backupator::backend::{Backend, Retry};
@@ -19,7 +20,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Parser)]
-#[command(name = "backupator", version, about = "Encrypted (post-quantum), incremental backups to pCloud")]
+#[command(name = "backupator", version, about = "Encrypted (post-quantum), incremental backups to pCloud or Google Drive")]
 struct Cli {
     #[command(subcommand)]
     cmd: Option<Cmd>,
@@ -87,8 +88,12 @@ struct Target {
     key: PathBuf,
     /// pCloud folder of the backup, e.g. /Backupator/Photos. Credentials: PCLOUD_TOKEN (+ PCLOUD_REGION eu|us),
     /// or PCLOUD_USERNAME and PCLOUD_PASSWORD (+ optional PCLOUD_REGION).
-    #[arg(long, conflicts_with = "local")]
+    #[arg(long, conflicts_with_all = ["local", "gdrive"])]
     pcloud: Option<String>,
+    /// Google Drive folder of the backup, e.g. /Backupator/Photos. Needs GDRIVE_CLIENT_ID and GDRIVE_CLIENT_SECRET
+    /// (your Google OAuth client); a code to enter on google.com/device is shown, unless GDRIVE_REFRESH_TOKEN is set.
+    #[arg(long, conflicts_with = "local")]
+    gdrive: Option<String>,
     /// Local folder of the backup instead of pCloud.
     #[arg(long)]
     local: Option<PathBuf>,
@@ -112,7 +117,10 @@ impl Target {
         if let Some(dir) = &self.local {
             return Ok(Arc::new(LocalBackend::new(dir)));
         }
-        let folder = self.pcloud.as_ref().ok_or_else(|| anyhow!("give --pcloud <folder> or --local <folder>"))?;
+        if let Some(folder) = &self.gdrive {
+            return Ok(Arc::new(Retry::new(GDrive::new(gdrive_login()?, folder)?)));
+        }
+        let folder = self.pcloud.as_ref().ok_or_else(|| anyhow!("give --pcloud <folder>, --gdrive <folder> or --local <folder>"))?;
         let api = match env("PCLOUD_REGION").as_deref().map(str::to_lowercase).as_deref() {
             Some("eu") => Some(pcloud::API_EU.to_string()),
             Some("us") => Some(pcloud::API_US.to_string()),
@@ -132,6 +140,24 @@ impl Target {
     fn repo(&self, create: bool) -> Result<Repo> {
         let (b, k) = (self.backend()?, self.key()?);
         if create { Repo::open_or_init(b, k, None) } else { Repo::open(b, k, None) }
+    }
+}
+
+/// Google Drive credentials from the environment, or from a login approved on Google's page.
+fn gdrive_login() -> Result<gdrive::Credentials> {
+    let id = env("GDRIVE_CLIENT_ID").ok_or_else(|| anyhow!("set GDRIVE_CLIENT_ID and GDRIVE_CLIENT_SECRET (your Google OAuth client)"))?;
+    let secret = env("GDRIVE_CLIENT_SECRET").ok_or_else(|| anyhow!("set GDRIVE_CLIENT_SECRET"))?;
+    let api = env("GDRIVE_API").unwrap_or_else(|| gdrive::API.to_string());
+    if let Some(refresh_token) = env("GDRIVE_REFRESH_TOKEN") {
+        return Ok(gdrive::Credentials { api, client_id: id, client_secret: secret, refresh_token });
+    }
+    let d = gdrive::device_start(&api, &id, &secret)?;
+    eprintln!("Open {} and enter the code {} (waiting for your approval…)", d.verification_url, d.user_code);
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(d.interval.max(1)));
+        if let gdrive::DevicePoll::Done(c) = gdrive::device_poll(&d)? {
+            return Ok(c);
+        }
     }
 }
 

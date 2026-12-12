@@ -175,7 +175,7 @@ jobs:
             type=ref,event=pr
           labels: |
             org.opencontainers.image.title=Backupator
-            org.opencontainers.image.description=Post-quantum encrypted, incremental backups of NAS folders to pCloud
+            org.opencontainers.image.description=Post-quantum encrypted, incremental backups of NAS folders to pCloud or Google Drive
             org.opencontainers.image.version=${{ steps.ver.outputs.version }}
 
       - name: Build (and push when publishing)

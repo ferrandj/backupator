@@ -4,7 +4,7 @@
 
 # Backupator
 
-**Post-quantum encrypted, incremental backups of your NAS folders to pCloud.**
+**Post-quantum encrypted, incremental backups of your NAS folders to pCloud or Google Drive.**
 <br>
 Set it up once in a small web app, forget it, and restore anywhere with nothing but your key file.
 
@@ -87,9 +87,12 @@ tests (see [Releases & CI](#releases--ci)).
    2. **Providers** → click the pCloud logo and connect your account (e-mail + password, region EU or US). The password is not stored: pCloud returns an
       access token, which is kept in `/data`. Two-factor authentication is supported: the next screen asks for the code
       (authenticator app, pCloud notification or SMS, or a recovery code).
-   3. **Sauvegardes** → *Nouvelle sauvegarde*: a folder (`/sources/photo`), a pCloud folder (`/Backupator/Photos`),
+      Or click the **Google Drive** logo: see [Google Drive](#google-drive) below (one-time setup of your own Google
+      client, then a code to enter on Google's page).
+   3. **Sauvegardes** → *Nouvelle sauvegarde*: a folder (`/sources/photo`), a destination (pCloud or Google Drive) and
+      a folder there (`/Backupator/Photos`),
       the key, and a schedule (every day at 02:30, every week, every N hours, or any cron expression). Create as many
-      backups as you have folders; several can share a key and a pCloud account.
+      backups as you have folders; several can share a key and an account.
    4. *Sauvegarder maintenant* for the first backup, or wait for the schedule.
 
 Update to the latest version:
@@ -109,6 +112,25 @@ Schedules are read in the container's `TZ` (set it, e.g. `Europe/Paris`).
 
 Optional password for the whole web app: `AUTH_USER` + `AUTH_PASSWORD` (otherwise keep it behind your VPN / reverse
 proxy; it can read everything you mounted).
+
+## Google Drive
+
+Backupator talks to Google Drive with **your own Google OAuth client** (free, five minutes, once). It only gets the
+`drive.file` permission: it sees the files it created itself, nothing else of your Drive. No password is involved: you
+approve the access on Google's page, and only the renewal token is kept in `/data`.
+
+1. On [console.cloud.google.com](https://console.cloud.google.com/), create a project, then *APIs & Services* →
+   *Library* → enable **Google Drive API**.
+2. *OAuth consent screen*: user type **External**, fill in the app name and your e-mail, then **Publish app**
+   (*In production*). Left in *Testing*, Google expires the access after 7 days and backups stop. `drive.file` is not a
+   sensitive scope, so publishing needs no review from Google.
+3. *Credentials* → *Create credentials* → *OAuth client ID* → type **TVs and Limited Input devices**. Copy the client ID
+   and the client secret.
+4. In Backupator: **Providers** → Google Drive, paste both, *Continuer*. Open the page shown (`google.com/device`, on any
+   device), sign in to the Google account to use and enter the code. The account appears by itself.
+
+Folders are created as needed (`/Backupator/Photos` lives at *My Drive › Backupator › Photos*). Every upload is checked
+against the SHA-256 Google computes, and a damaged or duplicated file is replaced or removed.
 
 ## Manage it from Claude (MCP)
 
@@ -198,10 +220,11 @@ must be restored byte for byte by every future version.
 choose the target folder (e.g. `/restore/photos`), *Restaurer*. An existing folder is never overwritten unless you
 ask for it.
 
-**Anywhere else (new NAS, laptop, the NAS burned down):** you need Docker, the key file and your pCloud login.
+**Anywhere else (new NAS, laptop, the NAS burned down):** you need Docker, the key file and your pCloud login (or your
+Google account and the client ID / secret of your Google OAuth client).
 
-- With the app: start a new container, *Clés* → *Importer une clé*, add the pCloud account, create a backup pointing to
-  the same pCloud folder with that key, then *Restaurer*.
+- With the app: start a new container, *Clés* → *Importer une clé*, add the account, create a backup pointing to
+  the same folder with that key, then *Restaurer*.
 - Without the app, one command:
 
 ```sh
@@ -215,7 +238,10 @@ docker run --rm -it \
 Other commands: `snapshots` (list the versions), `restore --snapshot <name>` (an older version),
 `restore --include 2024/holidays` (only part of it), `check --deep` (download and verify everything), `keygen`,
 `backup`. Run with `--help` for details. A key protected with a passphrase reads it from `BACKUPATOR_KEY_PASSPHRASE`;
-`PCLOUD_TOKEN` can replace the username and password.
+`PCLOUD_TOKEN` can replace the username and password (needed for an account with two-factor authentication).
+
+From Google Drive: `-e GDRIVE_CLIENT_ID='…' -e GDRIVE_CLIENT_SECRET='…'` and `--gdrive /Backupator/Photos` instead of
+the `PCLOUD_*` variables and `--pcloud`; the command shows a code to enter on `google.com/device`.
 
 ## Check
 
@@ -283,9 +309,10 @@ docker build -t backupator:test . && bash scripts/container-smoke.sh backupator:
 
 - **No pruning yet:** every version is kept forever at the destination (deduplication keeps that cheap, but the space
   is never reclaimed). Deleting old versions safely is the next feature.
-- **pCloud only** for now (plus a local / mounted folder as a destination, used by the tests and useful for a USB disk).
-- The pCloud client is tested against a fake server that mirrors the real pCloud API (login and upload formats were
-  checked against pCloud itself); use *Tester la destination* once after adding your account.
+- **pCloud and Google Drive** for now (plus a local / mounted folder as a destination, used by the tests and useful for
+  a USB disk).
+- The pCloud and Google Drive clients are tested against fake servers that mirror the real APIs (pCloud's login and
+  upload formats were checked against pCloud itself); use *Tester la destination* once after adding your account.
 - One task runs at a time (backups, restores and checks queue up), to spare the NAS's CPU, disk and bandwidth.
 
 ## License

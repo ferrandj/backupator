@@ -2,6 +2,7 @@
 //!
 //! Paths are relative to the repository root and use `/` (e.g. `packs/ab/ab12…`).
 
+pub mod gdrive;
 pub mod local;
 pub mod pcloud;
 

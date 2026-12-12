@@ -21,10 +21,11 @@ use std::time::Duration;
 pub const API_US: &str = "https://api.pcloud.com";
 pub const API_EU: &str = "https://eapi.pcloud.com";
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum TokenKind {
     /// Token returned by `userinfo?getauth=1` (login with e-mail and password).
+    #[default]
     Auth,
     /// OAuth 2 access token.
     Oauth,

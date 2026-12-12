@@ -1,13 +1,14 @@
 //! Everything the app keeps in its data folder (`/data`):
 //!
 //! ```text
-//! settings.json     pCloud accounts (tokens), backup jobs, key names      (0600)
+//! settings.json     provider accounts (tokens), backup jobs, key names    (0600)
 //! keys/<id>.key     key files                                             (0600)
 //! history.json      the last runs and their results
 //! schedule.json     when each schedule was last looked at (catch-up after downtime)
 //! cache/            local cache of the repositories' indexes (rebuilt automatically if lost)
 //! ```
 
+use crate::backend::gdrive::{self, GDrive};
 use crate::backend::local::{LocalBackend, write_atomic};
 use crate::backend::pcloud::{Credentials, PCloud, TokenKind};
 use crate::backend::{Backend, Retry};
@@ -21,21 +22,58 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+/// Where an account stores its data.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Provider {
+    #[default]
+    Pcloud,
+    Gdrive,
+}
+
+impl Provider {
+    pub fn label(self) -> &'static str {
+        match self {
+            Provider::Pcloud => "pCloud",
+            Provider::Gdrive => "Google Drive",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Account {
     pub id: String,
     pub name: String,
+    /// Absent in settings written before v1.5: pCloud.
+    #[serde(default)]
+    pub provider: Provider,
+    /// API base URL.
     pub api: String,
+    /// pCloud: session or OAuth token. Google Drive: refresh token.
     pub token: String,
+    #[serde(default)]
     pub token_kind: TokenKind,
     #[serde(default)]
     pub email: String,
     pub added: String,
+    /// Google Drive: the user's own OAuth client.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub client_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub client_secret: String,
 }
 
 impl Account {
     pub fn creds(&self) -> Credentials {
         Credentials { api: self.api.clone(), token: self.token.clone(), kind: self.token_kind.clone() }
+    }
+    pub fn gdrive_creds(&self) -> gdrive::Credentials {
+        gdrive::Credentials {
+            api: self.api.clone(),
+            client_id: self.client_id.clone(),
+            client_secret: self.client_secret.clone(),
+            refresh_token: self.token.clone(),
+        }
     }
 }
 
@@ -53,7 +91,19 @@ pub struct KeyMeta {
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Destination {
     Pcloud { account_id: String, folder: String },
+    Gdrive { account_id: String, folder: String },
     Local { path: String },
+}
+
+impl Destination {
+    /// The provider account it uses, if any.
+    pub fn account(&self) -> Option<(Provider, &str, &str)> {
+        match self {
+            Destination::Pcloud { account_id, folder } => Some((Provider::Pcloud, account_id, folder)),
+            Destination::Gdrive { account_id, folder } => Some((Provider::Gdrive, account_id, folder)),
+            Destination::Local { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -247,8 +297,17 @@ impl Store {
         Ok(match dest {
             Destination::Pcloud { account_id, folder } => {
                 let s = self.get();
-                let a = s.accounts.iter().find(|a| &a.id == account_id).ok_or_else(|| anyhow!("pCloud account not found"))?;
+                let a = s.accounts.iter().find(|a| &a.id == account_id && a.provider == Provider::Pcloud).ok_or_else(|| anyhow!("pCloud account not found"))?;
                 Arc::new(Retry::new(PCloud::new(a.creds(), folder)?))
+            }
+            Destination::Gdrive { account_id, folder } => {
+                let s = self.get();
+                let a = s
+                    .accounts
+                    .iter()
+                    .find(|a| &a.id == account_id && a.provider == Provider::Gdrive)
+                    .ok_or_else(|| anyhow!("Google Drive account not found"))?;
+                Arc::new(Retry::new(GDrive::new(a.gdrive_creds(), folder)?))
             }
             Destination::Local { path } => {
                 ensure!(Path::new(path).is_absolute(), "the destination folder must be an absolute path");
@@ -280,9 +339,11 @@ impl Store {
             crate::app::schedule::validate(&j.schedule)?;
         }
         match &j.destination {
-            Destination::Pcloud { account_id, folder } => {
-                ensure!(s.accounts.iter().any(|a| &a.id == account_id), "choose a pCloud account");
-                ensure!(!folder.trim().trim_matches('/').is_empty(), "choose a pCloud folder (e.g. /Backupator/Photos)");
+            Destination::Pcloud { .. } | Destination::Gdrive { .. } => {
+                let (provider, account_id, folder) = j.destination.account().unwrap();
+                let name = provider.label();
+                ensure!(s.accounts.iter().any(|a| a.id == account_id && a.provider == provider), "choose a {name} account");
+                ensure!(!folder.trim().trim_matches('/').is_empty(), "choose a {name} folder (e.g. /Backupator/Photos)");
             }
             Destination::Local { path } => {
                 ensure!(Path::new(path).is_absolute(), "the destination folder must be an absolute path");

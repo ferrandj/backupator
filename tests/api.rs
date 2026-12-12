@@ -389,6 +389,56 @@ fn pcloud_account_with_two_factor_authentication() {
 }
 
 #[test]
+fn google_drive_account_and_backup_through_the_api() {
+    use common::fake_gdrive;
+    let (fake, api) = fake_gdrive::start();
+    let t = tempfile::tempdir().unwrap();
+    let app = start(&t.path().join("data"), None);
+    let start_login = |id: &str| json!({"api": api, "client_id": id, "client_secret": fake_gdrive::CLIENT_SECRET, "name": "Drive perso"});
+    assert!(app.err("POST", "/api/accounts/gdrive", Some(start_login("unknown"))).contains("client ID"));
+    assert!(app.err("POST", "/api/accounts/gdrive", Some(json!({"api": "https://evil.example", "client_id": "x", "client_secret": "y"}))).contains("unknown"));
+    let r = app.ok("POST", "/api/accounts/gdrive", Some(start_login(fake_gdrive::CLIENT_ID)));
+    assert_eq!(r["login"]["user_code"], fake_gdrive::USER_CODE);
+    let login = r["login"]["id"].as_str().unwrap().to_string();
+    assert_eq!(app.ok("POST", "/api/accounts/gdrive/poll", Some(json!({"login": login})))["waiting"], true);
+    fake.approved.store(true, std::sync::atomic::Ordering::SeqCst);
+    let acc = app.ok("POST", "/api/accounts/gdrive/poll", Some(json!({"login": login})));
+    assert_eq!(acc["account"]["provider"], "gdrive");
+    assert_eq!(acc["account"]["name"], "Drive perso");
+    assert_eq!(acc["account"]["email"], fake_gdrive::EMAIL);
+    assert!(app.err("POST", "/api/accounts/gdrive/poll", Some(json!({"login": login}))).contains("expired"), "used up");
+    let acc_id = acc["account"]["id"].as_str().unwrap().to_string();
+    // the secrets never come back through the API
+    let settings = app.ok("GET", "/api/settings", None).to_string();
+    assert!(!settings.contains(fake_gdrive::REFRESH) && !settings.contains(fake_gdrive::CLIENT_SECRET));
+
+    let src = t.path().join("src");
+    edge_case_tree(&src, &mut Rng::new(34));
+    let key = app.ok("POST", "/api/keys", Some(json!({})))["key"]["id"].as_str().unwrap().to_string();
+    // a pCloud destination cannot use a Google account
+    let wrong = json!({"type": "pcloud", "account_id": acc_id, "folder": "B"});
+    assert!(app.err("POST", "/api/jobs", Some(json!({"name": "x", "source": src, "key_id": key, "destination": wrong}))).contains("pCloud account"));
+    let dest = json!({"type": "gdrive", "account_id": acc_id, "folder": "Backupator/NAS/"});
+    app.ok("POST", "/api/destinations/test", Some(json!({"destination": dest})));
+    let id =
+        app.ok("POST", "/api/jobs", Some(json!({"name": "nas", "source": src, "key_id": key, "destination": dest})))["job"]["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        app.store.job(&id).unwrap().destination,
+        backupator::app::store::Destination::Gdrive { account_id: acc_id.clone(), folder: "/Backupator/NAS".into() }
+    );
+    assert!(app.err("DELETE", &format!("/api/accounts/{acc_id}"), None).contains("used"));
+    app.ok("POST", &format!("/api/jobs/{id}/run"), None);
+    assert_eq!(app.last_run()["status"], "success");
+    assert!(fake.file_count() > 3);
+    let target = t.path().join("restored");
+    app.ok("POST", &format!("/api/jobs/{id}/restore"), Some(json!({"snapshot": "latest", "target": target})));
+    assert_eq!(app.last_run()["status"], "success");
+    assert_same_tree(&src, &target);
+    app.ok("POST", &format!("/api/jobs/{id}/check"), Some(json!({"deep": true})));
+    assert_eq!(app.last_run()["status"], "success");
+}
+
+#[test]
 fn browse_folders() {
     let t = tempfile::tempdir().unwrap();
     let app = start(&t.path().join("data"), None);

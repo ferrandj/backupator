@@ -2,7 +2,7 @@
 
 Guide for coding agents (and humans) working on Backupator. Read it before changing anything.
 
-Backupator makes post-quantum encrypted, incremental, deduplicated backups of NAS folders to pCloud, and restores them
+Backupator makes post-quantum encrypted, incremental, deduplicated backups of NAS folders to pCloud or Google Drive, and restores them
 anywhere with only the key file. **Backup ↔ restore reliability is priority number one**: a change that could make a
 restore fail, or silently restore a wrong byte, is never acceptable, whatever else it improves.
 
@@ -30,11 +30,11 @@ Change the Dockerfile, the entrypoint or anything about `/data` → run the cont
 | `src/backup.rs` | Scan, keyed FastCDC chunking, dedup, packs, upload pool, pending-packs journal (resume) |
 | `src/restore.rs` | Resumable restore: `.name.bkp-part` files, journal in `<target>/.backupator-restore/`, pack cache, compare phase |
 | `src/check.rs` | Quick and deep verification of a destination |
-| `src/backend/` | `Backend` trait, `Retry`, `local.rs` (atomic writes), `pcloud.rs` (pCloud HTTP API) |
+| `src/backend/` | `Backend` trait, `Retry`, `local.rs` (atomic writes), `pcloud.rs` (pCloud HTTP API), `gdrive.rs` (Google Drive API v3) |
 | `src/app/` | Web app: `store.rs` (settings, keys in `/data`), `runner.rs` (one task at a time, history), `schedule.rs` (cron, catch-up), `server.rs` (axum routes, auth, CSRF header, CSP), `mcp.rs` (MCP server on `/mcp`: tokens, JSON-RPC, tools) |
 | `src/main.rs` | CLI: `serve`, `keygen`, `snapshots`, `restore`, `backup`, `check` |
 | `web/` | Static UI (vanilla JS, French), embedded in the binary with `include_str!` |
-| `tests/` | `backup_restore.rs` (reliability), `api.rs`, `mcp.rs` (everything through MCP only), `pcloud.rs` (fake pCloud server in `common/`), `format_fixture.rs` |
+| `tests/` | `backup_restore.rs` (reliability), `api.rs`, `mcp.rs` (everything through MCP only), `pcloud.rs` (fake pCloud server in `common/`), `gdrive.rs` (fake Google Drive in `common/`, and the CLI), `format_fixture.rs` |
 | `tests/fixtures/repo-v1/` | A frozen v1 repository + its key: **every version must restore it byte for byte** |
 | `e2e/` | Playwright tests of the UI against the real binary |
 | `scripts/container-smoke.sh` | Smoke test of the built image (backup, restore, kill + resume, recreate, permissions) |
@@ -75,6 +75,12 @@ Change the Dockerfile, the entrypoint or anything about `/data` → run the cont
   This mirrors pCloud's own web app (undocumented API). Check any
   new call against the real API (with a fake token, wrong credentials give 2000, an unknown method gives HTTP 404)
   and keep the fake faithful.
+- Google Drive (`src/backend/gdrive.rs`) uses the user's own OAuth client (type *TVs and Limited Input devices*), the
+  device flow (`/device/code`, then `/token` until approved) and the `drive.file` scope; only the refresh token is
+  stored. Drive allows several files with the same name in a folder: listings deduplicate, `delete` removes every copy,
+  and after a verified upload (size + `sha256Checksum`) the same-name copies with other contents are deleted (a damaged
+  copy left behind made restores fail: see `damaged_and_duplicated_uploads`). The fake (`fake_gdrive`) pages listings
+  by 7 to exercise `nextPageToken`.
 
 ## Web UI
 

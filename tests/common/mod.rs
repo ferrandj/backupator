@@ -1,5 +1,5 @@
 //! Test helpers: random folder trees, exact tree comparison, a backend with injectable failures, and a fake pCloud
-//! server that speaks the same HTTP API as the real one.
+//! server and a fake Google Drive that speak the same HTTP APIs as the real ones.
 #![allow(dead_code)]
 
 use anyhow::Result;
@@ -557,6 +557,362 @@ pub mod fake_pcloud {
                     .route("/userinfo", get(userinfo_get).post(login_post))
                     .route("/login", post(login_method))
                     .route("/{method}", get(api).post(tfa))
+                    .layer(axum::extract::DefaultBodyLimit::max(256 << 20))
+                    .with_state(f2.clone());
+                let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = l.local_addr().unwrap().port();
+                f2.port.store(port as u32, Ordering::SeqCst);
+                tx.send(port).unwrap();
+                axum::serve(l, app).await.unwrap();
+            });
+        });
+        let port = rx.recv().unwrap();
+        (fake, format!("http://127.0.0.1:{port}"))
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ fake Google Drive
+
+/// A Google Drive that speaks the parts of the Drive v3 API and of Google OAuth that Backupator uses: the device
+/// login, refresh tokens (access tokens can be made to expire), files.list with `q` and paging, folder creation,
+/// resumable uploads, downloads, deletion. Faults can be injected.
+pub mod fake_gdrive {
+    use axum::{
+        Router,
+        body::Bytes,
+        extract::{Path as AxPath, Query, State},
+        http::{HeaderMap, StatusCode},
+        response::{IntoResponse, Response},
+        routing::{get, post, put},
+    };
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    pub const CLIENT_ID: &str = "client-123.apps.googleusercontent.com";
+    pub const CLIENT_SECRET: &str = "secret-456";
+    pub const REFRESH: &str = "refresh-token-789";
+    pub const USER_CODE: &str = "WXYZ-ABCD";
+    pub const EMAIL: &str = "someone@gmail.com";
+    const FOLDER: &str = "application/vnd.google-apps.folder";
+
+    #[derive(Clone, Debug)]
+    pub struct Node {
+        pub name: String,
+        pub parent: String,
+        pub folder: bool,
+        pub data: Vec<u8>,
+    }
+
+    pub struct Fake {
+        pub nodes: Mutex<BTreeMap<String, Node>>,
+        sessions: Mutex<HashMap<String, (String, String)>>,
+        next: AtomicU64,
+        pub port: AtomicU32,
+        pub approved: AtomicBool,
+        pub denied: AtomicBool,
+        pub revoked: AtomicBool,
+        access: Mutex<String>,
+        pub refreshes: AtomicU64,
+        pub page_size: AtomicU32,
+        pub fail_uploads: AtomicU32,
+        pub corrupt_uploads: AtomicU32,
+        /// The next N uploads are stored twice (as when a retried upload had in fact succeeded).
+        pub duplicate_uploads: AtomicU32,
+        pub fail_downloads: AtomicU32,
+        pub corrupt_downloads: AtomicU32,
+        pub rate_limited: AtomicU32,
+        pub uploads: AtomicU64,
+        pub downloads: AtomicU64,
+    }
+
+    impl Default for Fake {
+        fn default() -> Self {
+            Fake {
+                nodes: Mutex::new(BTreeMap::new()),
+                sessions: Mutex::new(HashMap::new()),
+                next: AtomicU64::new(1),
+                port: AtomicU32::new(0),
+                approved: AtomicBool::new(false),
+                denied: AtomicBool::new(false),
+                revoked: AtomicBool::new(false),
+                access: Mutex::new("access-0".into()),
+                refreshes: AtomicU64::new(0),
+                page_size: AtomicU32::new(7),
+                fail_uploads: AtomicU32::new(0),
+                corrupt_uploads: AtomicU32::new(0),
+                duplicate_uploads: AtomicU32::new(0),
+                fail_downloads: AtomicU32::new(0),
+                corrupt_downloads: AtomicU32::new(0),
+                rate_limited: AtomicU32::new(0),
+                uploads: AtomicU64::new(0),
+                downloads: AtomicU64::new(0),
+            }
+        }
+    }
+
+    impl Fake {
+        /// Make the current access token invalid (as after one hour).
+        pub fn expire_access(&self) {
+            *self.access.lock().unwrap() = format!("access-x{}", self.next.fetch_add(1, Ordering::SeqCst));
+        }
+        /// Path of a node from the root, for assertions.
+        pub fn path_of(&self, id: &str) -> String {
+            let nodes = self.nodes.lock().unwrap();
+            let mut parts = Vec::new();
+            let mut cur = id.to_string();
+            while let Some(n) = nodes.get(&cur) {
+                parts.push(n.name.clone());
+                cur = n.parent.clone();
+            }
+            parts.reverse();
+            format!("/{}", parts.join("/"))
+        }
+        pub fn file_count(&self) -> usize {
+            self.nodes.lock().unwrap().values().filter(|n| !n.folder).count()
+        }
+        fn new_id(&self) -> String {
+            format!("id{}", self.next.fetch_add(1, Ordering::SeqCst))
+        }
+    }
+
+    fn take(c: &AtomicU32) -> bool {
+        let mut v = c.load(Ordering::SeqCst);
+        while v > 0 {
+            match c.compare_exchange(v, v - 1, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return true,
+                Err(now) => v = now,
+            }
+        }
+        false
+    }
+
+    fn gerr(status: u16, reason: &str, msg: &str) -> Response {
+        (StatusCode::from_u16(status).unwrap(), axum::Json(json!({"error": {"code": status, "message": msg, "errors": [{"reason": reason}]}}))).into_response()
+    }
+
+    fn oerr(error: &str) -> Response {
+        (StatusCode::BAD_REQUEST, axum::Json(json!({"error": error, "error_description": error}))).into_response()
+    }
+
+    fn authed(f: &Fake, h: &HeaderMap) -> bool {
+        let want = format!("Bearer {}", f.access.lock().unwrap());
+        h.get("authorization").and_then(|v| v.to_str().ok()) == Some(want.as_str())
+    }
+
+    async fn device_code(axum::extract::Form(q): axum::extract::Form<HashMap<String, String>>) -> Response {
+        if q.get("client_id").map(String::as_str) != Some(CLIENT_ID) {
+            return (StatusCode::UNAUTHORIZED, axum::Json(json!({"error": "invalid_client"}))).into_response();
+        }
+        if q.get("scope").map(String::as_str) != Some("https://www.googleapis.com/auth/drive.file") {
+            return oerr("invalid_scope");
+        }
+        axum::Json(
+            json!({"device_code": "dev-code", "user_code": USER_CODE, "verification_url": "https://www.google.com/device", "interval": 1, "expires_in": 1800}),
+        )
+        .into_response()
+    }
+
+    async fn token(State(f): State<Arc<Fake>>, axum::extract::Form(q): axum::extract::Form<HashMap<String, String>>) -> Response {
+        if q.get("client_id").map(String::as_str) != Some(CLIENT_ID) || q.get("client_secret").map(String::as_str) != Some(CLIENT_SECRET) {
+            return (StatusCode::UNAUTHORIZED, axum::Json(json!({"error": "invalid_client"}))).into_response();
+        }
+        let access = || {
+            f.refreshes.fetch_add(1, Ordering::SeqCst);
+            let t = format!("access-{}", f.next.fetch_add(1, Ordering::SeqCst));
+            *f.access.lock().unwrap() = t.clone();
+            t
+        };
+        match q.get("grant_type").map(String::as_str) {
+            Some("urn:ietf:params:oauth:grant-type:device_code") => {
+                if f.denied.load(Ordering::SeqCst) {
+                    return oerr("access_denied");
+                }
+                if !f.approved.load(Ordering::SeqCst) {
+                    return (StatusCode::PRECONDITION_REQUIRED, axum::Json(json!({"error": "authorization_pending"}))).into_response();
+                }
+                axum::Json(
+                    json!({"access_token": access(), "refresh_token": REFRESH, "expires_in": 3599, "scope": "https://www.googleapis.com/auth/drive.file"}),
+                )
+                .into_response()
+            }
+            Some("refresh_token") => {
+                if q.get("refresh_token").map(String::as_str) != Some(REFRESH) || f.revoked.load(Ordering::SeqCst) {
+                    return oerr("invalid_grant");
+                }
+                axum::Json(json!({"access_token": access(), "expires_in": 3599})).into_response()
+            }
+            _ => oerr("unsupported_grant_type"),
+        }
+    }
+
+    /// The `q` expressions Backupator sends: name = '…', '…' in parents, mimeType =/!= folder, trashed = false.
+    fn matches(n: &Node, q: &str) -> bool {
+        let unq = |s: &str| s.replace("\\'", "'").replace("\\\\", "\\");
+        let quoted_after = |pat: &str| -> Option<String> {
+            let i = q.find(pat)? + pat.len();
+            let rest = &q[i..];
+            let mut out = String::new();
+            let mut esc = false;
+            for c in rest.chars() {
+                if esc {
+                    out.push(c);
+                    esc = false;
+                } else if c == '\\' {
+                    esc = true;
+                    out.push(c);
+                } else if c == '\'' {
+                    break;
+                } else {
+                    out.push(c);
+                }
+            }
+            Some(unq(&out))
+        };
+        if let Some(name) = quoted_after("name = '")
+            && n.name != name
+        {
+            return false;
+        }
+        let parent = q.split("' in parents").next().and_then(|s| s.rsplit_once('\'').map(|(_, p)| unq(p)));
+        if let Some(p) = parent
+            && n.parent != p
+        {
+            return false;
+        }
+        if q.contains(&format!("mimeType = '{FOLDER}'")) && !n.folder {
+            return false;
+        }
+        if q.contains(&format!("mimeType != '{FOLDER}'")) && n.folder {
+            return false;
+        }
+        true
+    }
+
+    fn meta(id: &str, n: &Node) -> Value {
+        json!({"id": id, "name": n.name, "size": n.data.len().to_string(), "mimeType": if n.folder { FOLDER } else { "application/octet-stream" }, "sha256Checksum": hex::encode(Sha256::digest(&n.data))})
+    }
+
+    async fn list(State(f): State<Arc<Fake>>, h: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
+        if !authed(&f, &h) {
+            return gerr(401, "authError", "Invalid Credentials");
+        }
+        if take(&f.rate_limited) {
+            return gerr(403, "userRateLimitExceeded", "User rate limit exceeded");
+        }
+        let expr = q.get("q").cloned().unwrap_or_default();
+        let all: Vec<Value> = f.nodes.lock().unwrap().iter().filter(|(_, n)| matches(n, &expr)).map(|(id, n)| meta(id, n)).collect();
+        let page = (f.page_size.load(Ordering::SeqCst) as usize).min(q.get("pageSize").and_then(|p| p.parse().ok()).unwrap_or(100));
+        let start: usize = q.get("pageToken").and_then(|p| p.parse().ok()).unwrap_or(0);
+        let end = (start + page).min(all.len());
+        let mut v = json!({"files": all[start.min(all.len())..end]});
+        if end < all.len() {
+            v["nextPageToken"] = json!(end.to_string());
+        }
+        axum::Json(v).into_response()
+    }
+
+    async fn create_folder(State(f): State<Arc<Fake>>, h: HeaderMap, body: Bytes) -> Response {
+        if !authed(&f, &h) {
+            return gerr(401, "authError", "Invalid Credentials");
+        }
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let parent = v["parents"][0].as_str().unwrap_or("root").to_string();
+        if parent != "root" && !f.nodes.lock().unwrap().get(&parent).is_some_and(|n| n.folder) {
+            return gerr(404, "notFound", "File not found");
+        }
+        let id = f.new_id();
+        let folder = v["mimeType"] == FOLDER;
+        f.nodes.lock().unwrap().insert(id.clone(), Node { name: v["name"].as_str().unwrap().into(), parent, folder, data: vec![] });
+        axum::Json(json!({"id": id})).into_response()
+    }
+
+    async fn upload_init(State(f): State<Arc<Fake>>, h: HeaderMap, Query(q): Query<HashMap<String, String>>, body: Bytes) -> Response {
+        if !authed(&f, &h) {
+            return gerr(401, "authError", "Invalid Credentials");
+        }
+        assert_eq!(q.get("uploadType").map(String::as_str), Some("resumable"));
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let sid = f.new_id();
+        f.sessions.lock().unwrap().insert(sid.clone(), (v["name"].as_str().unwrap().into(), v["parents"][0].as_str().unwrap().into()));
+        let port = f.port.load(Ordering::SeqCst);
+        (StatusCode::OK, [("location", format!("http://127.0.0.1:{port}/upload/session/{sid}"))]).into_response()
+    }
+
+    async fn upload_data(State(f): State<Arc<Fake>>, AxPath(sid): AxPath<String>, body: Bytes) -> Response {
+        if take(&f.fail_uploads) {
+            return gerr(503, "backendError", "Backend Error");
+        }
+        let Some((name, parent)) = f.sessions.lock().unwrap().remove(&sid) else { return gerr(404, "notFound", "no session") };
+        let mut data = body.to_vec();
+        if take(&f.corrupt_uploads) && !data.is_empty() {
+            let i = data.len() / 2;
+            data[i] ^= 0x40;
+        }
+        f.uploads.fetch_add(1, Ordering::SeqCst);
+        let copies = if take(&f.duplicate_uploads) { 2 } else { 1 };
+        let mut last = String::new();
+        for _ in 0..copies {
+            last = f.new_id();
+            f.nodes.lock().unwrap().insert(last.clone(), Node { name: name.clone(), parent: parent.clone(), folder: false, data: data.clone() });
+        }
+        axum::Json(json!({"id": last, "size": data.len().to_string(), "sha256Checksum": hex::encode(Sha256::digest(&data))})).into_response()
+    }
+
+    async fn file_get(State(f): State<Arc<Fake>>, h: HeaderMap, AxPath(id): AxPath<String>, Query(q): Query<HashMap<String, String>>) -> Response {
+        if !authed(&f, &h) {
+            return gerr(401, "authError", "Invalid Credentials");
+        }
+        assert_eq!(q.get("alt").map(String::as_str), Some("media"));
+        if take(&f.fail_downloads) {
+            return gerr(503, "backendError", "Backend Error");
+        }
+        let Some(n) = f.nodes.lock().unwrap().get(&id).cloned() else { return gerr(404, "notFound", "File not found") };
+        f.downloads.fetch_add(1, Ordering::SeqCst);
+        let mut d = n.data;
+        if take(&f.corrupt_downloads) && !d.is_empty() {
+            let i = d.len() / 3;
+            d[i] ^= 1;
+        }
+        d.into_response()
+    }
+
+    async fn file_delete(State(f): State<Arc<Fake>>, h: HeaderMap, AxPath(id): AxPath<String>) -> Response {
+        if !authed(&f, &h) {
+            return gerr(401, "authError", "Invalid Credentials");
+        }
+        match f.nodes.lock().unwrap().remove(&id) {
+            Some(_) => StatusCode::NO_CONTENT.into_response(),
+            None => gerr(404, "notFound", "File not found"),
+        }
+    }
+
+    async fn about(State(f): State<Arc<Fake>>, h: HeaderMap) -> Response {
+        if !authed(&f, &h) {
+            return gerr(401, "authError", "Invalid Credentials");
+        }
+        let used: usize = f.nodes.lock().unwrap().values().map(|n| n.data.len()).sum();
+        axum::Json(json!({"user": {"emailAddress": EMAIL}, "storageQuota": {"limit": (15u64 << 30).to_string(), "usage": used.to_string()}})).into_response()
+    }
+
+    /// Start the fake server; returns its state and base URL (used as the API and the OAuth base).
+    pub fn start() -> (Arc<Fake>, String) {
+        let fake = Arc::new(Fake::default());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let f2 = fake.clone();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+            rt.block_on(async move {
+                let app = Router::new()
+                    .route("/device/code", post(device_code))
+                    .route("/token", post(token))
+                    .route("/drive/v3/files", get(list).post(create_folder))
+                    .route("/drive/v3/files/{id}", get(file_get).delete(file_delete))
+                    .route("/drive/v3/about", get(about))
+                    .route("/upload/drive/v3/files", post(upload_init))
+                    .route("/upload/session/{sid}", put(upload_data))
                     .layer(axum::extract::DefaultBodyLimit::max(256 << 20))
                     .with_state(f2.clone());
                 let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

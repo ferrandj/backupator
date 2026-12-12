@@ -1,8 +1,8 @@
-# Backupator: encrypted (post-quantum) backups of NAS folders to pCloud. Ready to deploy, no secrets in this file.
+# Backupator: encrypted (post-quantum) backups of NAS folders to pCloud or Google Drive. Ready to deploy, no secrets in this file.
 #
 # Synology (Container Manager): create the folder /volume1/docker/backupator/data first, then
 # Container Manager -> Project -> Create -> paste this file (or use "docker compose up -d" over SSH).
-# Then open http://<nas-address>:10458, create a key (and DOWNLOAD it, keep it off the NAS), add your pCloud
+# Then open http://<nas-address>:10458, create a key (and DOWNLOAD it, keep it off the NAS), add your pCloud or Google Drive
 # account and create one backup per folder.
 services:
   backupator:
@@ -22,7 +22,7 @@ services:
       # Schedules ("every day at 02:30") are read in this time zone.
       TZ: Europe/Paris
     volumes:
-      # Settings, pCloud login token, encryption keys, history and a cache. Small. Back it up too, but remember:
+      # Settings, pCloud / Google Drive login tokens, encryption keys, history and a cache. Small. Back it up too, but remember:
       # the key you downloaded from the app is what lets you restore ANYWHERE, even if this NAS is gone.
       - /volume1/docker/backupator/data:/data
       # The folders to back up, read-only (the app never needs to write to them). One line per folder;

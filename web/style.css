@@ -77,3 +77,6 @@ details summary { cursor: pointer; color: var(--muted); }
 .code .small-btn { position: absolute; top: 6px; right: 6px; padding: 4px 10px; font-size: 13px; }
 .token-row { padding: 8px 0; border-bottom: 1px solid var(--line); }
 .steps { margin: 6px 0 8px; padding-left: 20px; }
+.user-code { font: 700 30px/1.2 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; letter-spacing: 3px; text-align: center; padding: 14px; margin: 10px 0; background: var(--bg); border: 1px dashed var(--line); border-radius: 8px; user-select: all; }
+a.btn { display: inline-block; text-decoration: none; word-break: break-all; }
+.help.error { color: var(--bad); }

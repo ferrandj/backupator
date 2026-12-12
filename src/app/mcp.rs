@@ -171,9 +171,9 @@ fn wrap(v: Value) -> Value {
     if v.is_object() { v } else { json!({"result": v}) }
 }
 
-const INSTRUCTIONS: &str = "Backupator makes post-quantum encrypted, incremental backups of NAS folders to pCloud and restores them. \
-Start with get_overview (backups, keys, pCloud accounts) and get_status (what is running). A backup job saves one folder of the \
-container (usually under /sources) to a pCloud folder, encrypted with one key. Backups, restores and checks run one at a time in a \
+const INSTRUCTIONS: &str = "Backupator makes post-quantum encrypted, incremental backups of NAS folders to pCloud or Google Drive and restores them. \
+Start with get_overview (backups, keys, storage accounts) and get_status (what is running). A backup job saves one folder of the \
+container (usually under /sources) to a folder of a storage account, encrypted with one key. Backups, restores and checks run one at a time in a \
 queue: run_backup / restore / check_backup only queue a task; follow it with get_status or wait_until_idle, then read the result \
 with get_history. Restores go to a folder of the container (usually under /restore); an interrupted restore is resumed by starting \
 the same restore again. Never delete a key that may still be needed: without it the backups made with it cannot be read. \
@@ -192,11 +192,11 @@ fn obj(props: Value, required: &[&str]) -> Value {
 fn destination_schema() -> Value {
     json!({
         "type": "object",
-        "description": "Where the backup goes: {\"type\":\"pcloud\",\"account_id\":\"…\",\"folder\":\"/Backupator/Photos\"} or {\"type\":\"local\",\"path\":\"/backups/photos\"} (a folder mounted in the container, e.g. a USB disk).",
+        "description": "Where the backup goes: {\"type\":\"pcloud\",\"account_id\":\"…\",\"folder\":\"/Backupator/Photos\"}, {\"type\":\"gdrive\",\"account_id\":\"…\",\"folder\":\"/Backupator/Photos\"} or {\"type\":\"local\",\"path\":\"/backups/photos\"} (a folder mounted in the container, e.g. a USB disk). The type must match the provider of the account.",
         "properties": {
-            "type": {"type": "string", "enum": ["pcloud", "local"]},
-            "account_id": s("pCloud account id (see get_overview), for type pcloud"),
-            "folder": s("folder in pCloud, e.g. /Backupator/Photos, for type pcloud"),
+            "type": {"type": "string", "enum": ["pcloud", "gdrive", "local"]},
+            "account_id": s("account id (see get_overview), for types pcloud and gdrive"),
+            "folder": s("folder in the storage, e.g. /Backupator/Photos, for types pcloud and gdrive"),
             "path": s("absolute folder in the container, for type local"),
         },
         "required": ["type"],
@@ -235,7 +235,7 @@ pub fn tools() -> Vec<Value> {
         tool(
             "get_overview",
             "Overview",
-            "Every backup job (with its schedule, next run and last result), the encryption keys, the pCloud accounts and the MCP tokens.",
+            "Every backup job (with its schedule, next run and last result), the encryption keys, the storage accounts (pCloud, Google Drive) and the MCP tokens.",
             none.clone(),
             true,
             false,
@@ -442,9 +442,32 @@ pub fn tools() -> Vec<Value> {
             false,
         ),
         tool(
-            "remove_pcloud_account",
-            "Remove a pCloud account",
-            "Forget a pCloud account (refused while a backup job uses it). Nothing is deleted in pCloud.",
+            "add_gdrive_account",
+            "Connect Google Drive",
+            "Start connecting a Google Drive. Needs the user's own Google Cloud OAuth client of type \"TVs and Limited Input devices\" (client ID and secret; the README explains how to create one, free). Returns {login: {id, user_code, verification_url}}: tell the user to open verification_url and enter user_code, then call check_gdrive_login. Backupator only gets access to the files it creates (drive.file scope).",
+            obj(
+                json!({
+                    "client_id": s("OAuth client ID (…apps.googleusercontent.com)"),
+                    "client_secret": s("OAuth client secret"),
+                    "name": s("name shown in the app"),
+                }),
+                &["client_id", "client_secret"],
+            ),
+            false,
+            false,
+        ),
+        tool(
+            "check_gdrive_login",
+            "Finish connecting Google Drive",
+            "After the user entered the code on the Google page: saves the account and returns it. Answers {waiting: true} while the user has not approved yet (call again a few seconds later).",
+            obj(json!({"login": s("login.id returned by add_gdrive_account")}), &["login"]),
+            false,
+            false,
+        ),
+        tool(
+            "remove_account",
+            "Remove a storage account",
+            "Forget a pCloud or Google Drive account (refused while a backup job uses it). Nothing is deleted in the storage.",
             obj(json!({"account_id": s("id of the account")}), &["account_id"]),
             false,
             true,
@@ -574,7 +597,10 @@ async fn call_tool(m: &Mcp, name: &str, a: &Value) -> Result<Value, String> {
         "add_pcloud_account" => api(m, M::POST, "/api/accounts/pcloud", Some(a.clone())).await,
         "confirm_pcloud_code" => api(m, M::POST, "/api/accounts/pcloud/tfa", Some(a.clone())).await,
         "send_pcloud_code" => api(m, M::POST, "/api/accounts/pcloud/tfa/send", Some(a.clone())).await,
-        "remove_pcloud_account" => api(m, M::DELETE, &format!("/api/accounts/{}", enc(arg_str(a, "account_id")?)), None).await,
+        "add_gdrive_account" => api(m, M::POST, "/api/accounts/gdrive", Some(json!({"client_id": arg_str(a, "client_id")?, "client_secret": arg_str(a, "client_secret")?, "name": a.get("name").and_then(Value::as_str).unwrap_or("")}))).await,
+        "check_gdrive_login" => api(m, M::POST, "/api/accounts/gdrive/poll", Some(a.clone())).await,
+        // former name of remove_account
+        "remove_account" | "remove_pcloud_account" => api(m, M::DELETE, &format!("/api/accounts/{}", enc(arg_str(a, "account_id")?)), None).await,
         "revoke_mcp_token" => api(m, M::DELETE, &format!("/api/mcp/tokens/{}", enc(arg_str(a, "token_id")?)), None).await,
         other => Err(format!("unknown tool {other}")),
     }

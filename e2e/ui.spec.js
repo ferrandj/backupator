@@ -68,6 +68,30 @@ function miniPcloud() {
   return new Promise((r) => srv.listen(0, '127.0.0.1', () => r({ srv, seen, url: `http://127.0.0.1:${srv.address().port}` })));
 }
 
+// A tiny Google (OAuth device flow + account information) for the Google Drive connection screens.
+function miniGoogle() {
+  const http = require('http');
+  const seen = { polls: 0, approved: false };
+  const srv = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (d) => { body += d; });
+    req.on('end', () => {
+      const q = Object.fromEntries(new URLSearchParams(body));
+      const url = req.url.split('?')[0];
+      const send = (status, v) => { res.statusCode = status; res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(v)); };
+      if (url === '/device/code') {
+        if (q.client_id !== 'cid.apps.googleusercontent.com') return send(401, { error: 'invalid_client' });
+        return send(200, { device_code: 'dev', user_code: 'QWER-TYUI', verification_url: 'https://www.google.com/device', expires_in: 600, interval: 1 });
+      }
+      if (url === '/token' && q.grant_type === 'refresh_token') return send(200, { access_token: 'acc', expires_in: 3600 });
+      if (url === '/token') { seen.polls++; return seen.approved ? send(200, { access_token: 'acc', refresh_token: 'ref', expires_in: 3600 }) : send(428, { error: 'authorization_pending' }); }
+      if (url === '/drive/v3/about' && req.headers.authorization === 'Bearer acc') return send(200, { user: { emailAddress: 'someone@gmail.com' }, storageQuota: { limit: '16106127360', usage: '1073741824' } });
+      return send(404, { error: { code: 404, message: 'not found' } });
+    });
+  });
+  return new Promise((r) => srv.listen(0, '127.0.0.1', () => r({ srv, seen, url: `http://127.0.0.1:${srv.address().port}` })));
+}
+
 test.describe('Backupator UI', () => {
   let app;
   test.afterEach(() => { if (app) app.proc.kill(); });
@@ -100,6 +124,55 @@ test.describe('Backupator UI', () => {
       await expect(page.locator('#tab-accounts')).toContainText('tfa@example.com');
     } finally {
       pc.srv.close();
+    }
+  });
+
+  test('Google Drive: client, code to enter at Google, account, then a job on it', async ({ page }) => {
+    const g = await miniGoogle();
+    app = await startApp();
+    try {
+      // point the connection at the mini server (the form only knows the real Google)
+      await page.route('**/api/accounts/gdrive', (route) => route.continue({ postData: JSON.stringify({ ...route.request().postDataJSON(), api: g.url }) }));
+      await page.goto(app.base);
+      await page.getByRole('button', { name: 'Providers' }).click();
+      await page.locator('.provider[data-provider="gdrive"]').click();
+      const dialog = page.locator('#dialog');
+      await expect(dialog.getByRole('heading', { name: 'Connecter Google Drive' })).toBeVisible();
+      await expect(dialog).toContainText('TV et appareils à entrée limitée');
+      await dialog.getByPlaceholder('…apps.googleusercontent.com').fill('wrong');
+      await dialog.getByPlaceholder('GOCSPX-…').fill('secret');
+      await dialog.getByRole('button', { name: 'Continuer' }).click();
+      await expect(page.locator('#toast')).toBeVisible();
+      await dialog.getByPlaceholder('…apps.googleusercontent.com').fill(' cid.apps.googleusercontent.com ');
+      await dialog.getByRole('button', { name: 'Continuer' }).click();
+      await expect(dialog.locator('.user-code')).toHaveText('QWER-TYUI');
+      await expect(dialog.getByRole('link', { name: 'https://www.google.com/device' })).toBeVisible();
+      await expect.poll(() => g.seen.polls).toBeGreaterThan(1);
+      await expect(dialog).toBeVisible();
+      g.seen.approved = true;
+      await expect(dialog).toBeHidden({ timeout: 10000 });
+      await expect(page.locator('#toast')).toContainText('someone@gmail.com');
+      await expect(page.locator('#tab-accounts')).toContainText('Google Drive · someone@gmail.com');
+      // the secrets never come back to the browser
+      const settings = await (await page.request.get(`${app.base}/api/settings`)).text();
+      expect(settings).not.toContain('secret');
+      expect(settings).not.toContain('"ref"');
+      // a job: the destination list offers Google Drive, with only the Google account
+      expect((await page.request.post(`${app.base}/api/keys`, { data: { name: 'k' }, headers: { 'X-Backupator': '1' } })).ok()).toBeTruthy();
+      await page.reload();
+      await page.click('#tabs button[data-tab=jobs]');
+      await page.click('text=+ Nouvelle sauvegarde');
+      await dialog.locator('input[placeholder=Photos]').fill('Docs');
+      await dialog.locator('select').first().selectOption('pcloud');
+      await expect(dialog).toContainText('Aucun compte pCloud');
+      await dialog.locator('select').first().selectOption('gdrive');
+      await expect(dialog.getByText('Compte Google Drive', { exact: true })).toBeVisible();
+      await expect(dialog.locator('select').nth(1).locator('option')).toHaveText(['someone@gmail.com']);
+      await dialog.locator('button.primary').click();
+      await expect(dialog).toBeHidden();
+      await expect(page.locator('#tab-jobs')).toContainText('/sources → Google Drive (someone@gmail.com) /Backupator');
+    } finally {
+      g.srv.close();
     }
   });
 
@@ -250,7 +323,7 @@ test.describe('Backupator UI', () => {
     await d.locator('input[type=text]').nth(1).fill(other);
     await d.locator('select').first().selectOption('local');
     await d.locator('input[type=text]').nth(3).fill(dest);
-    await d.locator('select').nth(2).selectOption('manual');
+    await d.locator('select:has(option[value=manual])').selectOption('manual');
     await d.getByText('Tester la destination').click();
     await expect(page.locator('#toast')).toContainText('contient déjà une sauvegarde');
     await d.locator('button.primary').click();

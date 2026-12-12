@@ -171,9 +171,9 @@ function renderActivity() {
 // ------------------------------------------------------------------------------------------------ jobs
 
 function destText(d) {
-  if (d.type === 'pcloud') {
+  if (d.type === 'pcloud' || d.type === 'gdrive') {
     const a = S.settings.accounts.find((x) => x.id === d.account_id);
-    return `pCloud ${a ? `(${a.email || a.name})` : '(compte supprimé)'} ${d.folder}`;
+    return `${d.type === 'gdrive' ? 'Google Drive' : 'pCloud'} ${a ? `(${a.email || a.name})` : '(compte supprimé)'} ${d.folder}`;
   }
   return `Dossier ${d.path}`;
 }
@@ -257,8 +257,8 @@ function jobForm(job) {
   const f = {
     name: h('input', { type: 'text', value: j.name, placeholder: 'Photos', required: true }),
     source: h('input', { type: 'text', value: j.source }),
-    dtype: h('select', {}, h('option', { value: 'pcloud' }, 'pCloud'), h('option', { value: 'local' }, 'Dossier (disque USB, autre partage…)')),
-    account: h('select', {}, s.accounts.map((a) => h('option', { value: a.id }, REGION[a.region] ? `${a.name} (${REGION[a.region]})` : a.name))),
+    dtype: h('select', {}, h('option', { value: 'pcloud' }, 'pCloud'), h('option', { value: 'gdrive' }, 'Google Drive'), h('option', { value: 'local' }, 'Dossier (disque USB, autre partage…)')),
+    account: h('select', {}),
     folder: h('input', { type: 'text', value: j.destination.folder || '/Backupator/' }),
     lpath: h('input', { type: 'text', value: j.destination.path || '/backups/' }),
     key: h('select', {}, s.keys.map((k) => h('option', { value: k.id }, `${k.name} (${k.id})`))),
@@ -272,18 +272,36 @@ function jobForm(job) {
     enabled: h('input', { type: 'checkbox', checked: j.enabled }),
   };
   f.dtype.value = j.destination.type;
-  f.account.value = j.destination.account_id || (s.accounts[0] && s.accounts[0].id) || '';
+  const accountsOf = (type) => s.accounts.filter((a) => (a.provider || 'pcloud') === type);
+  const providerName = (type) => (type === 'gdrive' ? 'Google Drive' : 'pCloud');
+  const accountLabel = h('label', {});
+  const folderLabel = h('label', {});
+  const noAccount = h('div', { class: 'help' });
+  // Lists the accounts of the chosen provider, keeping the selection when it still applies.
+  const fillAccounts = () => {
+    const type = f.dtype.value;
+    const list = accountsOf(type);
+    const keep = f.account.value || j.destination.account_id;
+    fill(f.account, list.map((a) => h('option', { value: a.id }, REGION[a.region] ? `${a.name} (${REGION[a.region]})` : a.name)));
+    f.account.value = list.some((a) => a.id === keep) ? keep : (list[0] ? list[0].id : '');
+    f.account.hidden = !list.length;
+    noAccount.hidden = !!list.length;
+    accountLabel.textContent = `Compte ${providerName(type)}`;
+    folderLabel.textContent = `Dossier dans ${providerName(type)}`;
+    noAccount.textContent = `Aucun compte ${providerName(type)} : ajoutez-en un dans l’onglet Providers.`;
+  };
   f.key.value = j.key_id;
   f.kind.value = sc.kind;
   f.day.value = sc.day;
   f.hours.value = sc.hours;
   f.compression.value = [0, 3, 6, 12, 19].includes(j.compression) ? j.compression : 6;
-  const pcloudBox = h('div', {}, h('label', {}, 'Compte pCloud'), s.accounts.length ? f.account : h('div', { class: 'help' }, 'Aucun compte : ajoutez-en un dans l’onglet Providers.'), h('label', {}, 'Dossier dans pCloud'), f.folder, h('div', { class: 'help' }, 'Un dossier par sauvegarde, par ex. /Backupator/Photos. Il peut déjà contenir une sauvegarde faite avec la même clé (sur un autre NAS par exemple).'));
+  const pcloudBox = h('div', {}, accountLabel, f.account, noAccount, folderLabel, f.folder, h('div', { class: 'help' }, 'Un dossier par sauvegarde, par ex. /Backupator/Photos. Il peut déjà contenir une sauvegarde faite avec la même clé (sur un autre NAS par exemple).'));
   const localBox = h('div', {}, h('label', {}, 'Dossier de destination (dans le conteneur)'), f.lpath);
   const schedBox = h('div', {});
   const srcPicker = h('div', {});
   const sync = () => {
-    pcloudBox.hidden = f.dtype.value !== 'pcloud';
+    pcloudBox.hidden = f.dtype.value === 'local';
+    if (f.dtype.value !== 'local') fillAccounts();
     localBox.hidden = f.dtype.value !== 'local';
     const k = f.kind.value;
     fill(schedBox,
@@ -298,7 +316,7 @@ function jobForm(job) {
   const body = () => ({
     name: f.name.value,
     source: f.source.value,
-    destination: f.dtype.value === 'pcloud' ? { type: 'pcloud', account_id: f.account.value, folder: f.folder.value } : { type: 'local', path: f.lpath.value },
+    destination: f.dtype.value === 'local' ? { type: 'local', path: f.lpath.value } : { type: f.dtype.value, account_id: f.account.value, folder: f.folder.value },
     key_id: f.key.value,
     schedule: buildSchedule(f),
     enabled: f.enabled.checked,
@@ -498,6 +516,7 @@ function renderKeys() {
 // Storage providers. Each one: how it looks in the grid and how to connect an account.
 const PROVIDERS = [
   { id: 'pcloud', name: 'pCloud', logo: '/pcloud.svg', text: 'Stockage en ligne suisse, serveurs en Europe ou aux États-Unis.', connect: connectPcloud },
+  { id: 'gdrive', name: 'Google Drive', logo: '/gdrive.svg', text: 'Le stockage de votre compte Google (15 Go offerts, ou Google One).', connect: connectGdrive },
 ];
 
 function renderAccounts() {
@@ -579,6 +598,63 @@ function connectPcloud() {
       h('button', { type: 'button', class: 'primary', onclick: submit }, 'Valider'),
     ]);
     code.focus();
+  }
+}
+
+function connectGdrive() {
+  const f = {
+    name: h('input', { type: 'text', placeholder: 'facultatif' }),
+    id: h('input', { type: 'text', placeholder: '…apps.googleusercontent.com', autocomplete: 'off' }),
+    secret: h('input', { type: 'password', placeholder: 'GOCSPX-…', autocomplete: 'off' }),
+  };
+  const steps = h('ol', { class: 'help steps' },
+    h('li', {}, 'Sur console.cloud.google.com, créez un projet puis activez « Google Drive API ».'),
+    h('li', {}, 'Écran de consentement OAuth : type « Externe », ajoutez votre adresse, puis « Publier l’application » (sinon Google déconnecte Backupator au bout de 7 jours).'),
+    h('li', {}, 'Identifiants → Créer un ID client OAuth → type « TV et appareils à entrée limitée ». Copiez l’ID client et le code secret ici.'));
+  openDialog('Connecter Google Drive', h('div', {},
+    h('div', { class: 'row provider-head' }, h('img', { src: '/gdrive.svg', alt: '', class: 'provider-logo' }),
+      h('div', { class: 'help' }, 'Backupator utilise votre propre client OAuth Google et n’a accès qu’aux fichiers qu’il crée lui-même (droit « drive.file »). Aucun mot de passe : vous autorisez l’accès sur la page de Google, et seul le jeton de renouvellement est conservé dans /data.')),
+    steps,
+    h('div', { class: 'grid2' }, h('div', {}, h('label', {}, 'ID client'), f.id), h('div', {}, h('label', {}, 'Code secret du client'), f.secret)),
+    h('label', {}, 'Nom'), f.name), [
+    h('button', { type: 'button', onclick: closeDialog }, 'Annuler'),
+    h('button', { type: 'button', class: 'primary', onclick: (e) => withBusy(e.target, async () => {
+      const r = await api('POST', '/api/accounts/gdrive', { name: f.name.value, client_id: f.id.value.trim(), client_secret: f.secret.value.trim() });
+      approve(r.login);
+    }) }, 'Continuer'),
+  ]);
+  f.id.focus();
+
+  function approve(login) {
+    const status = h('div', { class: 'help' }, 'En attente de votre autorisation…');
+    let stopped = false;
+    const done = () => { stopped = true; };
+    openDialog('Autoriser Backupator sur Google', h('div', {},
+      h('div', { class: 'row provider-head' }, h('img', { src: '/gdrive.svg', alt: '', class: 'provider-logo' }),
+        h('div', { class: 'help' }, 'Ouvrez la page ci-dessous (sur n’importe quel appareil), connectez-vous au compte Google voulu et saisissez ce code :')),
+      h('div', { class: 'user-code', 'data-code': login.user_code }, login.user_code),
+      h('div', { class: 'row' },
+        h('a', { href: login.verification_url, target: '_blank', rel: 'noopener', class: 'btn' }, login.verification_url),
+        h('button', { type: 'button', class: 'small-btn', onclick: () => copyText(login.user_code) }, 'Copier le code')),
+      status), [
+      h('button', { type: 'button', onclick: () => { done(); closeDialog(); } }, 'Annuler'),
+    ]);
+    const poll = async () => {
+      if (stopped || !$('#dialog').open) return;
+      try {
+        const r = await api('POST', '/api/accounts/gdrive/poll', { login: login.id });
+        if (r.waiting) { setTimeout(poll, Math.max(1, login.interval || 5) * 1000); return; }
+        done();
+        closeDialog();
+        toast(`Connecté : ${r.account.email} (${fmtBytes(r.used)} utilisés sur ${fmtBytes(r.quota)})`);
+        refreshSettings();
+      } catch (e) {
+        done();
+        status.textContent = e.message;
+        status.classList.add('error');
+      }
+    };
+    setTimeout(poll, Math.max(1, login.interval || 5) * 1000);
   }
 }
 

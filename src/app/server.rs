@@ -2,7 +2,8 @@
 
 use super::runner::{Runner, TaskKind};
 use super::schedule;
-use super::store::{Account, Destination, Job, Store, new_id};
+use super::store::{Account, Destination, Job, Provider, Store, new_id};
+use crate::backend::gdrive;
 use crate::backend::pcloud::{self, API_EU, API_US, TokenKind};
 use crate::crypto::MasterKey;
 use crate::keyfile;
@@ -31,11 +32,21 @@ pub struct AppState {
     tree_cache: Mutex<Option<(String, Arc<Tree>)>>,
     /// pCloud logins waiting for their two-factor code: id → (started, name of the account, challenge). Memory only.
     tfa: Mutex<HashMap<String, (std::time::Instant, String, pcloud::TfaChallenge)>>,
+    /// Google Drive logins waiting for the user to enter the code on google.com/device: id → (name, login).
+    gdrive_logins: Mutex<HashMap<String, (String, gdrive::DeviceLogin)>>,
 }
 
 impl AppState {
     pub fn new(store: Arc<Store>, runner: Arc<Runner>, version: String, auth: Option<(String, String)>) -> Arc<Self> {
-        Arc::new(Self { store, runner, version, auth, tree_cache: Mutex::new(None), tfa: Mutex::new(HashMap::new()) })
+        Arc::new(Self {
+            store,
+            runner,
+            version,
+            auth,
+            tree_cache: Mutex::new(None),
+            tfa: Mutex::new(HashMap::new()),
+            gdrive_logins: Mutex::new(HashMap::new()),
+        })
     }
 
     fn tfa_challenge(&self, id: &str) -> anyhow::Result<(String, pcloud::TfaChallenge)> {
@@ -73,6 +84,7 @@ const APP_JS: &str = include_str!("../../web/app.js");
 const STYLE_CSS: &str = include_str!("../../web/style.css");
 const ICON_SVG: &str = include_str!("../../web/icon.svg");
 const PCLOUD_SVG: &str = include_str!("../../web/pcloud.svg");
+const GDRIVE_SVG: &str = include_str!("../../web/gdrive.svg");
 
 fn asset(ct: &'static str, body: &'static str) -> Response {
     ([(header::CONTENT_TYPE, ct), (header::CACHE_CONTROL, "no-cache")], body).into_response()
@@ -88,6 +100,8 @@ fn api_routes() -> Router<Arc<AppState>> {
         .route("/api/accounts/pcloud", post(add_pcloud))
         .route("/api/accounts/pcloud/tfa", post(pcloud_tfa_code))
         .route("/api/accounts/pcloud/tfa/send", post(pcloud_tfa_send))
+        .route("/api/accounts/gdrive", post(add_gdrive))
+        .route("/api/accounts/gdrive/poll", post(gdrive_poll))
         .route("/api/accounts/{id}", delete(delete_account))
         .route("/api/keys", post(generate_key))
         .route("/api/keys/import", post(import_key))
@@ -115,6 +129,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/style.css", get(|| async { asset("text/css; charset=utf-8", STYLE_CSS) }))
         .route("/icon.svg", get(|| async { asset("image/svg+xml", ICON_SVG) }))
         .route("/pcloud.svg", get(|| async { asset("image/svg+xml", PCLOUD_SVG) }))
+        .route("/gdrive.svg", get(|| async { asset("image/svg+xml", GDRIVE_SVG) }))
         .merge(api_routes())
         .layer(middleware::from_fn_with_state(state.clone(), guard))
         .route("/healthz", get(|| async { "ok" }))
@@ -159,7 +174,10 @@ fn account_view(a: &Account) -> Value {
     } else {
         "custom"
     };
-    json!({ "id": a.id, "name": a.name, "email": a.email, "region": region, "added": a.added })
+    match a.provider {
+        Provider::Pcloud => json!({ "id": a.id, "provider": "pcloud", "name": a.name, "email": a.email, "region": region, "added": a.added }),
+        Provider::Gdrive => json!({ "id": a.id, "provider": "gdrive", "name": a.name, "email": a.email, "added": a.added }),
+    }
 }
 
 async fn status(State(st): S) -> ApiResult {
@@ -250,11 +268,14 @@ fn save_pcloud_account(store: &Store, name: &str, creds: pcloud::Credentials) ->
     let a = Account {
         id: new_id(),
         name: if name.trim().is_empty() { email.clone() } else { name.trim().to_string() },
+        provider: Provider::Pcloud,
         api: creds.api,
         token: creds.token,
         token_kind: creds.kind,
         email,
         added: chrono::Local::now().to_rfc3339(),
+        client_id: String::new(),
+        client_secret: String::new(),
     };
     let view = account_view(&a);
     store.update(|s| {
@@ -345,9 +366,84 @@ async fn pcloud_tfa_send(State(st): S, Json(b): Json<TfaSend>) -> ApiResult {
     Ok(Json(v))
 }
 
+#[derive(Deserialize)]
+struct GdriveStart {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    client_id: String,
+    #[serde(default)]
+    client_secret: String,
+    /// Tests only: a local fake Google.
+    #[serde(default)]
+    api: String,
+}
+
+async fn add_gdrive(State(st): S, Json(b): Json<GdriveStart>) -> ApiResult {
+    let st2 = st.clone();
+    let v = blocking(move || {
+        let api = match b.api.as_str() {
+            "" => gdrive::API.to_string(),
+            a if a.starts_with("http://127.0.0.1") || a.starts_with("http://localhost") => a.to_string(),
+            _ => bail!("unknown Google API address"),
+        };
+        let d = gdrive::device_start(&api, &b.client_id, &b.client_secret)?;
+        let id = new_id();
+        let out = json!({ "login": { "id": id, "user_code": d.user_code, "verification_url": d.verification_url, "interval": d.interval } });
+        let mut m = st2.gdrive_logins.lock().unwrap();
+        m.retain(|_, (_, l)| std::time::Instant::now() < l.expires);
+        m.insert(id, (b.name, d));
+        Ok(out)
+    })
+    .await?;
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct GdrivePoll {
+    login: String,
+}
+
+async fn gdrive_poll(State(st): S, Json(b): Json<GdrivePoll>) -> ApiResult {
+    let st2 = st.clone();
+    let v = blocking(move || {
+        let (name, d) = st2.gdrive_logins.lock().unwrap().get(&b.login).cloned().ok_or_else(|| anyhow!("this Google login expired: start again"))?;
+        let creds = match gdrive::device_poll(&d) {
+            Ok(gdrive::DevicePoll::Waiting) => return Ok(json!({ "waiting": true })),
+            Ok(gdrive::DevicePoll::Done(c)) => c,
+            Err(e) => {
+                st2.gdrive_logins.lock().unwrap().remove(&b.login);
+                return Err(e);
+            }
+        };
+        st2.gdrive_logins.lock().unwrap().remove(&b.login);
+        let (email, used, quota) = gdrive::account_info(&creds)?;
+        let a = Account {
+            id: new_id(),
+            name: if name.trim().is_empty() { email.clone() } else { name.trim().to_string() },
+            provider: Provider::Gdrive,
+            api: creds.api,
+            token: creds.refresh_token,
+            token_kind: Default::default(),
+            email,
+            added: chrono::Local::now().to_rfc3339(),
+            client_id: creds.client_id,
+            client_secret: creds.client_secret,
+        };
+        let view = account_view(&a);
+        st2.store.update(|s| {
+            s.accounts.push(a);
+            Ok(())
+        })?;
+        Ok(json!({ "account": view, "used": used, "quota": quota }))
+    })
+    .await?;
+    Ok(Json(v))
+}
+
 async fn delete_account(State(st): S, AxPath(id): AxPath<String>) -> ApiResult {
     st.store.update(|s| {
-        if let Some(j) = s.jobs.iter().find(|j| matches!(&j.destination, Destination::Pcloud { account_id, .. } if *account_id == id)) {
+        if let Some(j) = s.jobs.iter().find(|j| j.destination.account().is_some_and(|(_, a, _)| a == id)) {
             bail!("this account is used by the backup \"{}\"", j.name);
         }
         s.accounts.retain(|a| a.id != id);
@@ -465,6 +561,10 @@ impl JobBody {
             Destination::Pcloud { account_id, folder } => {
                 let f = folder.trim().trim_end_matches('/').to_string();
                 Destination::Pcloud { account_id, folder: if f.starts_with('/') { f } else { format!("/{f}") } }
+            }
+            Destination::Gdrive { account_id, folder } => {
+                let f = folder.trim().trim_end_matches('/').to_string();
+                Destination::Gdrive { account_id, folder: if f.starts_with('/') { f } else { format!("/{f}") } }
             }
             d => d,
         };
