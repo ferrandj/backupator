@@ -334,6 +334,53 @@ test.describe('Backupator UI', () => {
     await expect(dialog).toBeHidden();
   });
 
+  test('a backup can be saved incomplete, completed later, and only starts with « Démarrer »', async ({ page }) => {
+    app = await startApp();
+    const errors = [];
+    page.on('pageerror', (e) => errors.push(String(e)));
+    await page.goto(app.base);
+    await page.click('text=+ Nouvelle sauvegarde');
+    const d = page.locator('dialog');
+    await expect(d.locator('.save-note')).toContainText('Rien n’est sauvegardé ni planifié avant que vous cliquiez sur « Démarrer »');
+    // no name, no key, no account, a folder not mounted yet: saved anyway
+    await d.locator('input[type=text]').nth(1).fill(path.join(app.dir, 'pas-encore-monte'));
+    await d.locator('button.primary').click();
+    await expect(d).toBeHidden();
+    await expect(page.locator('#toast')).toContainText('en préparation : rien n’est lancé');
+    const card = page.locator('#tab-jobs .card.draft');
+    await expect(card.locator('h3')).toContainText('Nouvelle sauvegarde');
+    await expect(card).toContainText('À compléter avant de démarrer : le dossier à sauvegarder (introuvable dans le conteneur : est-il monté ?), la destination (compte et dossier), la clé de chiffrement');
+    await expect(card.getByRole('button', { name: 'Démarrer' })).toBeDisabled();
+
+    // completed later
+    expect((await page.request.post(`${app.base}/api/keys`, { data: { name: 'k' }, headers: { 'X-Backupator': '1' } })).ok()).toBeTruthy();
+    const src = makeSource(app.dir);
+    await page.reload();
+    await card.getByRole('button', { name: 'Compléter' }).click();
+    await expect(d.locator('input[placeholder=Photos]')).toHaveValue('Nouvelle sauvegarde');
+    await d.locator('input[placeholder=Photos]').fill('Papiers');
+    await d.locator('input[type=text]').nth(1).fill(src);
+    await d.locator('select').first().selectOption('local');
+    await d.locator('input[type=text]').nth(3).fill(path.join(app.dir, 'dest'));
+    await d.locator('button.primary').click();
+    await expect(d).toBeHidden();
+    await expect(card).toContainText('Prête à démarrer.');
+    expect(fs.existsSync(path.join(app.dir, 'dest'))).toBe(false);
+
+    // the confirmation can be cancelled: still nothing
+    await card.getByRole('button', { name: 'Démarrer' }).click();
+    await d.getByRole('button', { name: 'Annuler' }).click();
+    await expect(card).toBeVisible();
+    await card.getByRole('button', { name: 'Démarrer' }).click();
+    await d.getByRole('button', { name: 'Démarrer' }).click();
+    await expect(page.locator('#tab-jobs .card.draft')).toHaveCount(0);
+    await expect(page.locator('#tab-jobs .badge.success')).toBeVisible({ timeout: 30_000 });
+    // once started, editing says saving does not run it
+    await page.locator('#tab-jobs').getByRole('button', { name: 'Modifier' }).click();
+    await expect(d.locator('.save-note')).toContainText('Enregistrer ne lance pas de sauvegarde');
+    expect(errors).toEqual([]);
+  });
+
   test('first backup and full restore from the browser', async ({ page }) => {
     app = await startApp();
     const errors = [];
@@ -363,13 +410,24 @@ test.describe('Backupator UI', () => {
     await d.locator('input[type=text]').nth(3).fill(path.join(app.dir, 'dest'));
     await d.getByText('Tester la destination').click();
     await expect(page.locator('#toast')).toContainText('Destination OK');
+    await expect(d.locator('.save-note')).toContainText('Enregistrer ne lance rien');
     await d.locator('button.primary').click();
     await expect(page.locator('#tab-jobs h3', { hasText: 'Photos' })).toBeVisible();
-    await expect(page.locator('#tab-jobs')).toContainText('tous les jours à 02:30');
+    // saved, ready, but nothing started
+    await expect(page.locator('#tab-jobs .badge.draft')).toHaveText('en préparation');
+    await expect(page.locator('#tab-jobs')).toContainText('Prête à démarrer.');
+    await expect(page.locator('#tab-jobs')).toContainText('Une fois démarrée : tous les jours à 02:30');
+    expect(fs.existsSync(path.join(app.dir, 'dest', 'config'))).toBe(false);
+    await expect(page.getByText('Sauvegarder maintenant')).toHaveCount(0);
 
-    await page.click('text=Sauvegarder maintenant');
+    await page.locator('#tab-jobs').getByRole('button', { name: 'Démarrer' }).click();
+    await expect(d).toContainText('une première sauvegarde est lancée maintenant, puis tous les jours à 02:30');
+    await d.getByRole('button', { name: 'Démarrer' }).click();
+    await expect(page.locator('#tab-jobs .badge.draft')).toHaveCount(0);
+    await expect(page.locator('#tab-jobs')).toContainText('Planifiée : tous les jours à 02:30');
     await expect(page.locator('#tab-jobs .badge.success')).toBeVisible({ timeout: 30_000 });
     await expect(page.locator('#tab-jobs')).toContainText('3 fichiers');
+    await expect(page.getByText('Sauvegarder maintenant')).toBeVisible();
 
     // restore everything, browsing into the snapshot first
     await page.click('text=Restaurer…');

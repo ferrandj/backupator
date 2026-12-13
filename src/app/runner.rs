@@ -5,7 +5,7 @@ use crate::backup::{BackupOptions, backup};
 use crate::check::check;
 use crate::progress::{Monitor, Progress, is_cancelled};
 use crate::restore::{RestoreOptions, restore};
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -122,6 +122,9 @@ impl Runner {
     /// Queue a task. A job is never queued twice for the same kind of work.
     pub fn enqueue(&self, job_id: &str, kind: TaskKind, trigger: &str) -> Result<u64> {
         let job = self.store.job(job_id)?;
+        if job.draft && kind == TaskKind::Backup {
+            bail!("\"{}\" is still being prepared: complete it and start it first", job.name);
+        }
         let mut q = self.queue.lock().unwrap();
         let busy = q.iter().any(|t| t.job_id == job_id && t.kind.label() == kind.label())
             || self.current.lock().unwrap().as_ref().map(|(t, ..)| t.job_id == job_id && t.kind.label() == kind.label()).unwrap_or(false);
@@ -241,6 +244,7 @@ impl Runner {
             let job = self.store.job(&task.job_id)?;
             match &task.kind {
                 TaskKind::Backup => {
+                    ensure!(!job.draft, "\"{}\" is still being prepared: complete it and start it first", job.name);
                     let repo = self.store.repo(&job, true)?;
                     let opts = BackupOptions { job: job.name.clone(), compression: job.compression, excludes: job.excludes.clone(), ..Default::default() };
                     let s = backup(&repo, std::path::Path::new(&job.source), &opts, mon)?;

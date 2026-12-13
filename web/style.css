@@ -82,3 +82,12 @@ a.btn { display: inline-block; text-decoration: none; word-break: break-all; }
 .help.error { color: var(--bad); }
 .badge.beta { margin-left: 6px; vertical-align: middle; text-transform: uppercase; font-size: 10px; }
 .remote-picker { margin-top: 6px; } .remote-picker .browser { max-height: 240px; overflow: auto; margin: 6px 0; }
+
+/* backups saved while being prepared */
+.card.draft { border: 1px dashed var(--muted); }
+.badge.draft { background: #e8eefb; color: #3056a8; }
+@media (prefers-color-scheme: dark) { .badge.draft { background: var(--bg); color: #8fb0f0; } }
+.small.missing { color: var(--warn); }
+.small.ok { color: var(--ok); }
+.alert.info { border-color: #3056a8; }
+.save-note { margin-top: 14px; }

@@ -2,7 +2,7 @@
 
 use super::runner::{Runner, TaskKind};
 use super::schedule;
-use super::store::{Account, Destination, Job, Provider, Store, new_id};
+use super::store::{Account, Destination, Job, Provider, Settings, Store, new_id};
 use crate::backend::gdrive;
 use crate::backend::pcloud::{self, API_EU, API_US, TokenKind};
 use crate::backend::rclone;
@@ -114,6 +114,7 @@ fn api_routes() -> Router<Arc<AppState>> {
         .route("/api/jobs", post(create_job))
         .route("/api/jobs/{id}", put(update_job).delete(delete_job))
         .route("/api/jobs/{id}/run", post(run_job))
+        .route("/api/jobs/{id}/start", post(start_job))
         .route("/api/jobs/{id}/check", post(check_job))
         .route("/api/jobs/{id}/restore", post(restore_job))
         .route("/api/jobs/{id}/snapshots", get(snapshots))
@@ -206,13 +207,19 @@ async fn settings(State(st): S) -> ApiResult {
         .map(|j| {
             let last = history.iter().find(|r| r.job_id == j.id && r.kind == "backup");
             let last_ok = history.iter().find(|r| r.job_id == j.id && r.kind == "backup" && (r.status == "success" || r.status == "warning"));
-            let next = if j.enabled && !j.schedule.trim().is_empty() { schedule::next_after(&j.schedule, &now).map(|d| d.to_rfc3339()) } else { None };
+            let next =
+                if j.enabled && !j.draft && !j.schedule.trim().is_empty() { schedule::next_after(&j.schedule, &now).map(|d| d.to_rfc3339()) } else { None };
+            // what still prevents a backup being prepared from starting
+            let (missing, problem) =
+                if j.draft { (st.store.missing_parts(&s, j), st.store.validate_job(&s, j).err().map(|e| format!("{e:#}"))) } else { (vec![], None) };
             json!({
                 "job": j,
                 "schedule_text": if j.schedule.trim().is_empty() { String::new() } else { schedule::describe(&j.schedule) },
                 "next_run": next,
                 "last": last,
                 "last_success": last_ok.map(|r| r.finished.clone()),
+                "missing": missing,
+                "problem": problem,
             })
         })
         .collect();
@@ -629,9 +636,12 @@ async fn delete_key(State(st): S, AxPath(id): AxPath<String>) -> ApiResult {
 
 #[derive(Deserialize)]
 struct JobBody {
+    #[serde(default)]
     name: String,
+    #[serde(default)]
     source: String,
     destination: Destination,
+    #[serde(default)]
     key_id: String,
     #[serde(default)]
     schedule: String,
@@ -641,6 +651,9 @@ struct JobBody {
     compression: i32,
     #[serde(default)]
     excludes: Vec<String>,
+    /// Save it as being prepared: it may be incomplete and nothing runs until it is started.
+    #[serde(default)]
+    draft: bool,
 }
 fn yes() -> bool {
     true
@@ -676,32 +689,57 @@ impl JobBody {
             enabled: self.enabled,
             compression: self.compression,
             excludes: self.excludes.into_iter().map(|e| e.trim().to_string()).filter(|e| !e.is_empty()).collect(),
+            draft: self.draft,
         }
     }
 }
 
+/// Checks a job before it is saved, naming a backup being prepared that has no name yet.
+fn vet_job(store: &Store, s: &Settings, j: &mut Job) -> anyhow::Result<()> {
+    if j.draft {
+        if j.name.is_empty() {
+            let taken = |n: &str| s.jobs.iter().any(|o| o.id != j.id && o.name.eq_ignore_ascii_case(n));
+            j.name = (1..).map(|i| if i == 1 { "Nouvelle sauvegarde".to_string() } else { format!("Nouvelle sauvegarde {i}") }).find(|n| !taken(n)).unwrap();
+        }
+        store.validate_draft(s, j)
+    } else {
+        store.validate_job(s, j)
+    }
+}
+
+// Saving never starts a backup: a new one from the web page is saved as being prepared, and runs once started.
 async fn create_job(State(st): S, Json(b): Json<JobBody>) -> ApiResult {
-    let job = b.into_job(new_id());
-    let store = st.store.clone();
-    let j2 = job.clone();
-    store.update(|s| {
-        st.store.validate_job(s, &j2)?;
-        s.jobs.push(j2);
+    let mut job = b.into_job(new_id());
+    st.store.update(|s| {
+        vet_job(&st.store, s, &mut job)?;
+        s.jobs.push(job.clone());
         Ok(())
     })?;
     Ok(Json(json!({ "job": job })))
 }
 
 async fn update_job(State(st): S, AxPath(id): AxPath<String>, Json(b): Json<JobBody>) -> ApiResult {
-    let job = b.into_job(id.clone());
-    let j2 = job.clone();
+    let mut job = b.into_job(id.clone());
     st.store.update(|s| {
-        st.store.validate_job(s, &j2)?;
+        vet_job(&st.store, s, &mut job)?;
         let slot = s.jobs.iter_mut().find(|j| j.id == id).ok_or_else(|| anyhow!("backup job not found"))?;
-        *slot = j2;
+        *slot = job.clone();
         Ok(())
     })?;
     Ok(Json(json!({ "job": job })))
+}
+
+/// Start a backup that was being prepared: everything is checked, its schedule becomes active and a first backup is queued.
+async fn start_job(State(st): S, AxPath(id): AxPath<String>) -> ApiResult {
+    st.store.update(|s| {
+        let job = s.jobs.iter().find(|j| j.id == id).cloned().ok_or_else(|| anyhow!("backup job not found"))?;
+        ensure!(job.draft, "\"{}\" is already started", job.name);
+        st.store.validate_job(s, &Job { draft: false, ..job })?;
+        s.jobs.iter_mut().find(|j| j.id == id).unwrap().draft = false;
+        Ok(())
+    })?;
+    let task = st.runner.enqueue(&id, TaskKind::Backup, "start")?;
+    Ok(Json(json!({ "task": task, "job": st.store.job(&id)? })))
 }
 
 async fn delete_job(State(st): S, AxPath(id): AxPath<String>) -> ApiResult {

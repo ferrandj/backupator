@@ -45,7 +45,7 @@ pub fn tick(store: &Store, runner: &Runner, now: DateTime<Local>) {
     let mut last: BTreeMap<String, String> = std::fs::read(&path).ok().and_then(|r| serde_json::from_slice(&r).ok()).unwrap_or_default();
     let settings = store.get();
     let mut changed = false;
-    for job in settings.jobs.iter().filter(|j| j.enabled && !j.schedule.trim().is_empty()) {
+    for job in settings.jobs.iter().filter(|j| j.enabled && !j.draft && !j.schedule.trim().is_empty()) {
         let since = last.get(&job.id).and_then(|s| DateTime::parse_from_rfc3339(s).ok()).map(|d| d.with_timezone(&Local));
         match since {
             None => {
@@ -69,8 +69,8 @@ pub fn tick(store: &Store, runner: &Runner, now: DateTime<Local>) {
             Some(_) => {}
         }
     }
-    // forget removed jobs
-    let ids: Vec<String> = settings.jobs.iter().map(|j| j.id.clone()).collect();
+    // forget removed jobs, and jobs being prepared (their schedule counts from when they are started)
+    let ids: Vec<String> = settings.jobs.iter().filter(|j| !j.draft).map(|j| j.id.clone()).collect();
     let before = last.len();
     last.retain(|k, _| ids.contains(k));
     if changed || last.len() != before {

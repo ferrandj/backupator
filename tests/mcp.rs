@@ -203,6 +203,20 @@ fn complete_management_through_mcp_only() {
     assert!(app.tool(&tok, "delete_key", json!({"key_id": key})).unwrap_err().contains("used by"), "a key in use is never deleted");
     app.ok(&tok, "delete_job", json!({"job_id": job}));
     assert!(dest.join("config").exists(), "deleting a job never deletes the backups");
+
+    // a backup prepared in several steps, started at the end
+    let draft =
+        app.ok(&tok, "create_job", json!({"name": "Plus tard", "draft": true, "destination": {"type": "local"}}))["job"]["id"].as_str().unwrap().to_string();
+    assert!(app.tool(&tok, "run_backup", json!({"job_id": draft})).unwrap_err().contains("being prepared"));
+    assert!(app.tool(&tok, "start_job", json!({"job_id": draft})).is_err(), "incomplete: not started");
+    let dest2 = t.path().join("dest2");
+    app.ok(&tok, "update_job", json!({"job_id": draft, "source": src, "key_id": key, "destination": {"type": "local", "path": dest2}}));
+    assert!(!dest2.exists(), "saving starts nothing");
+    app.ok(&tok, "start_job", json!({"job_id": draft}));
+    app.ok(&tok, "wait_until_idle", json!({"timeout_seconds": 120}));
+    let h = app.ok(&tok, "get_history", json!({"limit": 1, "job_id": draft}));
+    assert_eq!(h["runs"][0]["status"], "success", "{h}");
+    app.ok(&tok, "delete_job", json!({"job_id": draft}));
     let status = app.ok(&tok, "get_status", json!({}));
     assert!(status["current"].is_null());
 
@@ -220,6 +234,7 @@ fn proton_drive_tool_checks_its_arguments() {
     let list = app.rpc(&tok, "tools/list", json!({})).to_string();
     assert!(list.contains("add_proton_account") && list.contains("BETA"));
     assert!(list.contains("browse_storage") && list.contains("create_storage_folder"));
+    assert!(list.contains("start_job") && list.contains("draft"));
     let r = app.rpc(&tok, "tools/call", json!({"name": "add_proton_account", "arguments": {"username": "me@proton.me"}})).to_string();
     assert!(r.contains("password"), "{r}");
     let r = app.rpc(&tok, "tools/call", json!({"name": "add_proton_account", "arguments": {"username": " ", "password": "x"}})).to_string();

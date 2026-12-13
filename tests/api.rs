@@ -538,3 +538,78 @@ fn browse_and_create_folders_of_an_account() {
     assert!(app.err("POST", &format!("/api/accounts/{id}/folders"), Some(json!({"path": "/a/../b"}))).contains("invalid"));
     assert!(app.err("GET", "/api/accounts/nope/folders", None).contains("not found"));
 }
+
+/// A backup can be saved while being prepared, even incomplete: nothing runs (by hand or on schedule)
+/// until it is started, and starting checks everything, activates it and makes a first backup.
+#[test]
+fn prepare_a_backup_then_start_it() {
+    let t = tempfile::tempdir().unwrap();
+    let app = start(&t.path().join("data"), None);
+    // almost nothing filled in: no name, no folder, no account, no key
+    let job = app.ok("POST", "/api/jobs", Some(json!({"draft": true, "destination": {"type": "pcloud"}, "schedule": "0 3 * * *"})))["job"].clone();
+    let id = job["id"].as_str().unwrap().to_string();
+    assert_eq!(job["name"], "Nouvelle sauvegarde", "a name is given when none was typed");
+    assert_eq!(job["draft"], true);
+    let second = app.ok("POST", "/api/jobs", Some(json!({"draft": true, "destination": {"type": "local"}})))["job"].clone();
+    assert_eq!(second["name"], "Nouvelle sauvegarde 2");
+    app.ok("DELETE", &format!("/api/jobs/{}", second["id"].as_str().unwrap()), None);
+    // without draft, an incomplete backup is still refused
+    assert!(!app.err("POST", "/api/jobs", Some(json!({"name": "x", "destination": {"type": "pcloud"}}))).is_empty());
+
+    let view = |app: &App| app.ok("GET", "/api/settings", None)["jobs"].as_array().unwrap().iter().find(|j| j["job"]["id"] == id).unwrap().clone();
+    let v = view(&app);
+    assert_eq!(v["missing"], json!(["source", "destination", "key"]));
+    assert!(v["next_run"].is_null(), "not scheduled while being prepared");
+    assert!(v["problem"].is_string());
+
+    // it cannot run, by hand, on schedule, or be started while incomplete
+    assert!(app.err("POST", &format!("/api/jobs/{id}/run"), None).contains("being prepared"));
+    assert!(!app.err("POST", &format!("/api/jobs/{id}/start"), None).is_empty());
+    assert!(app.store.job(&id).unwrap().draft, "a refused start changes nothing");
+    let at = |d: u32, h: u32| Local.with_ymd_and_hms(2026, 12, d, h, 0, 0).unwrap();
+    for (d, h) in [(1, 1), (1, 3), (2, 3), (5, 4)] {
+        schedule::tick(&app.store, &app.runner, at(d, h));
+    }
+    app.runner.wait_idle();
+    assert!(app.runner.history().is_empty(), "nothing ran");
+
+    // completed bit by bit, still without starting anything
+    let src = t.path().join("src");
+    write(&src, "a.txt", b"hello");
+    write(&src, "sub/b.txt", b"world");
+    let key = app.ok("POST", "/api/keys", Some(json!({"name": "k"})))["key"]["id"].as_str().unwrap().to_string();
+    let dest = t.path().join("dest");
+    let full = json!({"draft": true, "name": "Photos", "source": src, "key_id": key, "schedule": "0 3 * * *", "destination": {"type": "local", "path": dest}});
+    app.ok("PUT", &format!("/api/jobs/{id}"), Some(full.clone()));
+    let v = view(&app);
+    assert_eq!(v["missing"], json!([]));
+    assert!(v["problem"].is_null());
+    assert!(app.err("POST", &format!("/api/jobs/{id}/run"), None).contains("being prepared"), "saving never starts it");
+    schedule::tick(&app.store, &app.runner, at(6, 4));
+    app.runner.wait_idle();
+    assert!(app.runner.history().is_empty());
+    assert!(!dest.exists(), "nothing was written at the destination");
+
+    // start: active, scheduled and a first backup made
+    let r = app.ok("POST", &format!("/api/jobs/{id}/start"), None);
+    assert!(r["task"].is_u64());
+    let run = app.last_run();
+    assert_eq!(run["status"], "success", "{run}");
+    assert_eq!(run["trigger"], "start");
+    let v = view(&app);
+    assert!(v["job"].get("draft").is_none() || v["job"]["draft"] == false);
+    assert!(v["next_run"].is_string());
+    assert!(app.err("POST", &format!("/api/jobs/{id}/start"), None).contains("already started"));
+    // the first scheduled occurrence counts from the start (no catch-up of the time it was being prepared)
+    schedule::tick(&app.store, &app.runner, at(7, 2));
+    app.runner.wait_idle();
+    assert_eq!(app.runner.history().len(), 1);
+    schedule::tick(&app.store, &app.runner, at(7, 3));
+    app.runner.wait_idle();
+    assert_eq!(app.runner.history().len(), 2);
+    // and what it saved restores identically
+    let target = t.path().join("restored");
+    app.ok("POST", &format!("/api/jobs/{id}/restore"), Some(json!({"snapshot": "latest", "target": target})));
+    assert_eq!(app.last_run()["status"], "success");
+    assert_same_tree(&src, &target);
+}

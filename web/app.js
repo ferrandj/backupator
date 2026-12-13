@@ -216,6 +216,47 @@ function destText(d) {
   return `Dossier ${d.path}`;
 }
 
+function deleteJobBtn(job) {
+  return h('button', { type: 'button', class: 'danger', onclick: async () => { if (await confirmBox('Supprimer la tâche ?', `La tâche « ${job.name} » est retirée de cette application. Les sauvegardes déjà faites restent à leur destination et restent restaurables avec la clé.`, 'Supprimer')) { await api('DELETE', `/api/jobs/${job.id}`); refreshSettings(); } } }, 'Supprimer');
+}
+
+const MISSING = {
+  name: 'un nom (unique)',
+  source: 'le dossier à sauvegarder',
+  source_not_found: 'le dossier à sauvegarder (introuvable dans le conteneur : est-il monté ?)',
+  destination: 'la destination (compte et dossier)',
+  key: 'la clé de chiffrement',
+  schedule: 'la planification (expression cron invalide)',
+  excludes: 'les exclusions (motif invalide)',
+  compression: 'la compression',
+};
+
+// A backup saved while being prepared: nothing runs until « Démarrer ».
+function draftCard(job, parts, problem) {
+  const missing = parts.length ? parts.map((p) => MISSING[p] || problem || p).join(', ') : '';
+  const dest = job.destination.type === 'local' ? job.destination.path : job.destination.account_id ? destText(job.destination) : '';
+  return h('div', { class: 'card draft' },
+    h('div', { class: 'row spread' },
+      h('div', {},
+        h('h3', {}, job.name, ' ', h('span', { class: 'badge draft' }, 'en préparation')),
+        h('div', { class: 'small muted mono' }, `${job.source || '(dossier à choisir)'} → ${dest || '(destination à choisir)'}`)),
+      h('span', { class: 'badge' }, 'pas démarrée')),
+    h('div', { class: 'small', style: 'margin:8px 0' }, 'Rien n’est lancé ni planifié tant qu’elle n’est pas démarrée.',
+      job.schedule ? ` Une fois démarrée : ${describeSchedule(job.schedule)}.` : ' Une fois démarrée : manuelle (pas de planification).'),
+    missing ? h('div', { class: 'small missing' }, h('b', {}, 'À compléter avant de démarrer : '), missing) : h('div', { class: 'small ok' }, 'Prête à démarrer.'),
+    h('div', { class: 'row', style: 'margin-top:10px' },
+      h('button', { type: 'button', class: 'primary', disabled: !!missing, title: missing ? 'Complétez-la d’abord (Modifier)' : '', onclick: (e) => withBusy(e.target, async () => {
+        if (!await confirmBox('Démarrer la sauvegarde ?', `« ${job.name} » est activée : une première sauvegarde est lancée maintenant${job.schedule && job.enabled ? `, puis ${describeSchedule(job.schedule)}` : ''}.`, 'Démarrer')) return;
+        await api('POST', `/api/jobs/${job.id}/start`);
+        toast('Démarrée : première sauvegarde lancée');
+        refreshSettings();
+        refreshStatus();
+      }) }, 'Démarrer'),
+      h('button', { type: 'button', onclick: () => jobForm(job) }, missing ? 'Compléter' : 'Modifier'),
+      h('button', { type: 'button', onclick: () => { S.restore.job = job.id; switchTab('restore'); } }, 'Restaurer…'),
+      deleteJobBtn(job)));
+}
+
 function renderJobs() {
   const root = $('#tab-jobs');
   const s = S.settings;
@@ -223,7 +264,7 @@ function renderJobs() {
   for (const k of s.keys.filter((k) => !k.exported)) {
     alerts.push(h('div', { class: 'alert bad' }, h('b', {}, 'Clé non sauvegardée : '), `« ${k.name} ». Sans elle, aucune restauration n’est possible (même par vous). `, h('a', { onclick: () => switchTab('keys') }, 'Télécharger la clé')));
   }
-  const cards = s.jobs.map(({ job, last, next_run, last_success }) => h('div', { class: 'card' },
+  const cards = s.jobs.map(({ job, last, next_run, last_success, missing, problem }) => job.draft ? draftCard(job, missing || [], problem) : h('div', { class: 'card' },
     h('div', { class: 'row spread' },
       h('div', {},
         h('h3', {}, job.name, ' ', job.enabled ? null : h('span', { class: 'badge' }, 'désactivée')),
@@ -239,14 +280,14 @@ function renderJobs() {
       h('button', { type: 'button', onclick: () => { S.restore.job = job.id; switchTab('restore'); } }, 'Restaurer…'),
       h('button', { type: 'button', onclick: () => jobForm(job) }, 'Modifier'),
       h('button', { type: 'button', onclick: () => checkForm(job) }, 'Vérifier'),
-      h('button', { type: 'button', class: 'danger', onclick: async () => { if (await confirmBox('Supprimer la tâche ?', `La tâche « ${job.name} » est retirée de cette application. Les sauvegardes déjà faites restent à leur destination et restent restaurables avec la clé.`, 'Supprimer')) { await api('DELETE', `/api/jobs/${job.id}`); refreshSettings(); } } }, 'Supprimer'))));
+      deleteJobBtn(job))));
   fill(root,
     ...alerts,
     h('div', { class: 'row spread' }, h('h2', {}, 'Sauvegardes'), h('button', { type: 'button', class: 'primary', onclick: () => jobForm(null) }, '+ Nouvelle sauvegarde')),
     cards.length ? cards : h('div', { class: 'card empty' },
       s.keys.length ? null : h('p', {}, '1. Créez une clé de chiffrement (onglet Clés) et téléchargez-la.'),
       s.accounts.length ? null : h('p', {}, '2. Connectez votre compte pCloud (onglet Providers).'),
-      h('p', {}, 'Puis créez une sauvegarde : un dossier, une destination, une planification.')),
+      h('p', {}, 'Puis créez une sauvegarde : un dossier, une destination, une planification. Enregistrez-la (même incomplète), puis cliquez sur « Démarrer » quand elle est prête.')),
   );
 }
 
@@ -290,10 +331,12 @@ function buildSchedule(f) {
 
 function jobForm(job) {
   const s = S.settings;
+  // a new backup, or one still being prepared, is saved without starting anything
+  const draft = !job || !!job.draft;
   const j = job || { name: '', source: '/sources', destination: { type: 'pcloud', account_id: s.accounts[0] ? s.accounts[0].id : '', folder: '/Backupator/' }, key_id: s.keys[0] ? s.keys[0].id : '', schedule: '30 2 * * *', enabled: true, compression: 6, excludes: ['@eaDir', '#recycle', '.DS_Store', 'Thumbs.db', '*.tmp'] };
   const sc = parseSchedule(j.schedule);
   const f = {
-    name: h('input', { type: 'text', value: j.name, placeholder: 'Photos', required: true }),
+    name: h('input', { type: 'text', value: j.name, placeholder: 'Photos', required: !draft }),
     source: h('input', { type: 'text', value: j.source }),
     dtype: h('select', {}, h('option', { value: 'pcloud' }, 'pCloud'), h('option', { value: 'gdrive' }, 'Google Drive'), h('option', { value: 'proton' }, 'Proton Drive (bêta)'), h('option', { value: 'local' }, 'Dossier (disque USB, autre partage…)')),
     account: h('select', {}),
@@ -328,7 +371,8 @@ function jobForm(job) {
     folderLabel.textContent = `Dossier dans ${providerName(type)}`;
     noAccount.textContent = `Aucun compte ${providerName(type)} : ajoutez-en un dans l’onglet Providers.`;
   };
-  f.key.value = j.key_id;
+  // a key created since it was saved (or none chosen yet): offer the first one, as for a new backup
+  f.key.value = s.keys.some((k) => k.id === j.key_id) ? j.key_id : (s.keys[0] ? s.keys[0].id : '');
   f.kind.value = sc.kind;
   f.day.value = sc.day;
   f.hours.value = sc.hours;
@@ -369,6 +413,7 @@ function jobForm(job) {
     enabled: f.enabled.checked,
     compression: parseInt(f.compression.value, 10),
     excludes: f.excludes.value.split('\n'),
+    draft,
   });
   const testBtn = h('button', { type: 'button', onclick: (e) => withBusy(e.target, async () => {
     const r = await api('POST', '/api/destinations/test', { destination: body().destination });
@@ -384,7 +429,10 @@ function jobForm(job) {
     h('label', {}, 'Compression'), f.compression,
     h('label', {}, 'Exclusions (une par ligne)'), f.excludes,
     h('div', { class: 'help' }, 'Motifs relatifs au dossier : « @eaDir » exclut ce nom partout, « cache/** » un sous-dossier, « *.tmp » une extension.'),
-    h('label', { class: 'inline' }, f.enabled, 'Planification active')),
+    h('label', { class: 'inline' }, f.enabled, 'Planification active'),
+    draft
+      ? h('div', { class: 'alert info save-note' }, h('b', {}, 'Enregistrer ne lance rien. '), 'La sauvegarde reste « en préparation » : vous pouvez l’enregistrer même incomplète et la compléter plus tard. Rien n’est sauvegardé ni planifié avant que vous cliquiez sur « Démarrer » dans la liste.')
+      : h('div', { class: 'help save-note' }, 'Enregistrer ne lance pas de sauvegarde : les changements s’appliquent à la prochaine (planifiée ou « Sauvegarder maintenant »).')),
   [
     testBtn,
     h('button', { type: 'button', onclick: closeDialog }, 'Annuler'),
@@ -392,7 +440,7 @@ function jobForm(job) {
       if (job) await api('PUT', `/api/jobs/${job.id}`, body());
       else await api('POST', '/api/jobs', body());
       closeDialog();
-      toast('Enregistré');
+      toast(draft ? 'Enregistrée, en préparation : rien n’est lancé' : 'Enregistré');
       refreshSettings();
     }) }, 'Enregistrer'),
   ]);
@@ -445,7 +493,7 @@ function renderRestore() {
   if (!s.jobs.length) {
     fill(root, h('h2', {}, 'Restaurer'), h('div', { class: 'card' },
       h('p', {}, 'Aucune sauvegarde configurée.'),
-      h('p', { class: 'muted' }, 'Pour restaurer sur une nouvelle machine : importez la clé (onglet Clés), connectez pCloud, puis créez une sauvegarde pointant vers le même dossier pCloud (sans planification). Ses sauvegardes apparaîtront ici.')));
+      h('p', { class: 'muted' }, 'Pour restaurer sur une nouvelle machine : importez la clé (onglet Clés), connectez pCloud, puis créez une sauvegarde pointant vers le même dossier pCloud et enregistrez-la sans la démarrer. Ses sauvegardes apparaîtront ici.')));
     return;
   }
   if (!R.job || !s.jobs.find((j) => j.job.id === R.job)) R.job = s.jobs[0].job.id;

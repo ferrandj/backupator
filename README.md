@@ -95,7 +95,11 @@ tests (see [Releases & CI](#releases--ci)).
       hold a backup and create one; a folder that does not exist is created by the first backup),
       the key, and a schedule (every day at 02:30, every week, every N hours, or any cron expression). Create as many
       backups as you have folders; several can share a key and an account.
-   4. *Sauvegarder maintenant* for the first backup, or wait for the schedule.
+      *Enregistrer* never starts anything: the backup is saved **en préparation**, even incomplete, so you can
+      prepare it now and finish it later. Nothing is backed up or scheduled until you start it; its card lists what
+      is still missing.
+   4. *Démarrer* on its card: everything is checked, the schedule becomes active and the first backup runs. Then
+      *Sauvegarder maintenant* runs one on demand.
 
 Update to the latest version:
 
@@ -192,7 +196,7 @@ The MCP tab shows these snippets ready to copy, with your address and token.
 | Area | Tools |
 | --- | --- |
 | Overview | `get_overview` (everything at once), `get_status`, `get_history`, `wait_until_idle` |
-| Backups | `create_job`, `update_job` (only the fields given), `delete_job` (the backed-up data stays), `run_backup`, `check_backup` (`deep` to decrypt everything), `cancel_task`, `test_destination`, `browse_folders` |
+| Backups | `create_job` (`draft` to prepare one, incomplete, that runs nothing), `start_job`, `update_job` (only the fields given), `delete_job` (the backed-up data stays), `run_backup`, `check_backup` (`deep` to decrypt everything), `cancel_task`, `test_destination`, `browse_folders` |
 | Versions & restore | `list_snapshots`, `browse_snapshot`, `restore` (a version, all or part of it, to any folder; resumes if interrupted) |
 | Keys | `create_key`, `import_key`, `export_key`, `delete_key` |
 | Providers & access | `add_pcloud_account`, `remove_pcloud_account`, `revoke_mcp_token` |
@@ -254,7 +258,7 @@ ask for it.
 Google account and the client ID / secret of your Google OAuth client).
 
 - With the app: start a new container, *Clés* → *Importer une clé*, add the account, create a backup pointing to
-  the same folder with that key, then *Restaurer*.
+  the same folder with that key and save it without starting it, then *Restaurer*.
 - Without the app, one command:
 
 ```sh

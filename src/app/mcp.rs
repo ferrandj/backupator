@@ -213,6 +213,7 @@ fn job_props() -> Value {
         "enabled": {"type": "boolean", "description": "whether the schedule is active (default true)"},
         "compression": {"type": "integer", "minimum": 0, "maximum": 19, "description": "zstd level, 0 = none, default 6"},
         "excludes": {"type": "array", "items": {"type": "string"}, "description": "glob patterns to skip, e.g. [\"@eaDir\", \"*.tmp\", \"cache/**\"]"},
+        "draft": {"type": "boolean", "description": "true = save it as being prepared: it may be incomplete, runs no backup and is not scheduled until start_job (default false: complete, active job)"},
     })
 }
 
@@ -271,8 +272,8 @@ pub fn tools() -> Vec<Value> {
         tool(
             "create_job",
             "Create a backup",
-            "Create a backup job (one folder → one destination, with a key and an optional schedule).",
-            obj(job_props(), &["name", "source", "destination", "key_id"]),
+            "Create a backup job (one folder → one destination, with a key and an optional schedule). Creating a job never starts a backup: use run_backup, or start_job for one saved with draft=true (which may leave out source, key_id or the account/folder).",
+            obj(job_props(), &["name", "destination"]),
             false,
             false,
         ),
@@ -281,6 +282,14 @@ pub fn tools() -> Vec<Value> {
             "Change a backup",
             "Change some settings of a backup job; fields not given keep their value.",
             obj(update_props, &["job_id"]),
+            false,
+            false,
+        ),
+        tool(
+            "start_job",
+            "Start a prepared backup",
+            "Start a backup job saved as being prepared (draft): checks that it is complete, activates its schedule and queues a first backup.",
+            obj(json!({"job_id": job_id()}), &["job_id"]),
             false,
             false,
         ),
@@ -594,6 +603,7 @@ async fn call_tool(m: &Mcp, name: &str, a: &Value) -> Result<Value, String> {
         }
         "delete_job" => api(m, M::DELETE, &format!("/api/jobs/{}", enc(arg_str(a, "job_id")?)), None).await,
         "run_backup" => api(m, M::POST, &format!("/api/jobs/{}/run", enc(arg_str(a, "job_id")?)), Some(json!({}))).await,
+        "start_job" => api(m, M::POST, &format!("/api/jobs/{}/start", enc(arg_str(a, "job_id")?)), Some(json!({}))).await,
         "check_backup" => {
             let deep = a.get("deep").and_then(Value::as_bool).unwrap_or(false);
             api(m, M::POST, &format!("/api/jobs/{}/check", enc(arg_str(a, "job_id")?)), Some(json!({"deep": deep}))).await

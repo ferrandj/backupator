@@ -95,10 +95,29 @@ pub struct KeyMeta {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Destination {
-    Pcloud { account_id: String, folder: String },
-    Gdrive { account_id: String, folder: String },
-    Proton { account_id: String, folder: String },
-    Local { path: String },
+    // fields may be missing while a backup is being prepared: validation says what is left to choose
+    Pcloud {
+        #[serde(default)]
+        account_id: String,
+        #[serde(default)]
+        folder: String,
+    },
+    Gdrive {
+        #[serde(default)]
+        account_id: String,
+        #[serde(default)]
+        folder: String,
+    },
+    Proton {
+        #[serde(default)]
+        account_id: String,
+        #[serde(default)]
+        folder: String,
+    },
+    Local {
+        #[serde(default)]
+        path: String,
+    },
 }
 
 impl Destination {
@@ -130,6 +149,9 @@ pub struct Job {
     pub compression: i32,
     #[serde(default)]
     pub excludes: Vec<String>,
+    /// Saved while being prepared: may be incomplete, never runs a backup and is not scheduled until it is started.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub draft: bool,
 }
 
 fn yes() -> bool {
@@ -370,6 +392,56 @@ impl Store {
         if create { Repo::open_or_init(backend, key, Some(&cache)) } else { Repo::open(backend, key, Some(&cache)) }
     }
 
+    /// What a backup being prepared must already respect: the rest is checked when it is started.
+    pub fn validate_draft(&self, s: &Settings, j: &Job) -> Result<()> {
+        ensure!(!j.name.trim().is_empty(), "give the backup a name");
+        ensure!(!s.jobs.iter().any(|o| o.id != j.id && o.name.eq_ignore_ascii_case(j.name.trim())), "another backup already has that name");
+        ensure!((0..=19).contains(&j.compression), "compression must be between 0 and 19");
+        Ok(())
+    }
+
+    /// What is still missing before a backup being prepared can start, one word per part of the form
+    /// (name, source, source_not_found, destination, key, schedule, excludes, compression, or other when only the full check fails).
+    pub fn missing_parts(&self, s: &Settings, j: &Job) -> Vec<&'static str> {
+        let mut out = vec![];
+        if j.name.trim().is_empty() || s.jobs.iter().any(|o| o.id != j.id && o.name.eq_ignore_ascii_case(j.name.trim())) {
+            out.push("name");
+        }
+        let src = Path::new(&j.source);
+        if !src.is_absolute() {
+            out.push("source");
+        } else if !src.is_dir() {
+            out.push("source_not_found");
+        }
+        let dest_ok = match &j.destination {
+            Destination::Local { path } => Path::new(path).is_absolute() && !(src.is_absolute() && Path::new(path).starts_with(src)),
+            d => {
+                let (provider, account_id, folder) = d.account().unwrap();
+                s.accounts.iter().any(|a| a.id == account_id && a.provider == provider) && !folder.trim().trim_matches('/').is_empty()
+            }
+        };
+        if !dest_ok {
+            out.push("destination");
+        }
+        if !s.keys.iter().any(|k| k.id == j.key_id) {
+            out.push("key");
+        }
+        if !j.schedule.trim().is_empty() && crate::app::schedule::validate(&j.schedule).is_err() {
+            out.push("schedule");
+        }
+        if j.excludes.iter().any(|p| globset::Glob::new(p.trim()).is_err()) {
+            out.push("excludes");
+        }
+        if !(0..=19).contains(&j.compression) {
+            out.push("compression");
+        }
+        if out.is_empty() && self.validate_job(s, j).is_err() {
+            out.push("other");
+        }
+        out
+    }
+
+    /// Full check, for a backup that can run (or is about to be started).
     pub fn validate_job(&self, s: &Settings, j: &Job) -> Result<()> {
         ensure!(!j.name.trim().is_empty(), "give the backup a name");
         ensure!(!s.jobs.iter().any(|o| o.id != j.id && o.name.eq_ignore_ascii_case(j.name.trim())), "another backup already has that name");
@@ -464,6 +536,7 @@ mod tests {
             enabled: true,
             compression: 6,
             excludes: vec!["*.tmp".into()],
+            draft: false,
         };
         let st = s.get();
         s.validate_job(&st, &j).unwrap();
@@ -477,6 +550,14 @@ mod tests {
         assert!(s.validate_job(&st, &j).is_err());
         j.destination = Destination::Pcloud { account_id: "nope".into(), folder: "/B".into() };
         assert!(s.validate_job(&st, &j).is_err());
+        // a backup being prepared can be saved incomplete: no folder, no account, no key, unfinished schedule
+        j.draft = true;
+        j.source = String::new();
+        j.key_id = String::new();
+        j.schedule = "every".into();
+        s.validate_draft(&st, &j).unwrap();
+        j.name = " ".into();
+        assert!(s.validate_draft(&st, &j).is_err(), "it still needs a name");
     }
 
     #[test]
