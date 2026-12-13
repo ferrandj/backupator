@@ -186,3 +186,26 @@ fn two_factor_login_with_a_code_a_recovery_code_or_an_sms() {
     // accounts without 2FA still log in directly with login_start
     assert!(matches!(pcloud::login_start(Some(&api), fake_pcloud::USER, fake_pcloud::PASSWORD).unwrap(), pcloud::Login::Done(_)));
 }
+
+#[test]
+fn browse_and_create_folders() {
+    use backupator::backend::Folders;
+    let (_f, api) = fake_pcloud::start();
+    let p = PCloud::new(creds(&api), "/").unwrap();
+    let root = p.browse("").unwrap();
+    assert!(root.exists && !root.has_backup());
+    assert_eq!(p.browse("/Backupator/Photos").unwrap(), Default::default(), "missing folder: exists = false");
+    p.create_folder("/Backupator/Photos/").unwrap();
+    p.create_folder("Backupator/Photos").unwrap();
+    p.create_folder("Backupator/Docs").unwrap();
+    assert_eq!(p.browse("").unwrap().dirs, vec!["Backupator"]);
+    assert_eq!(p.browse("Backupator").unwrap().dirs, vec!["Docs", "Photos"]);
+    assert!(p.browse("Backupator/Photos").unwrap().exists);
+    // a backup there is recognised
+    let b: Arc<dyn Backend> = Arc::new(PCloud::new(creds(&api), "/Backupator/Photos").unwrap());
+    Repo::open_or_init(b, MasterKey::generate(), None).unwrap();
+    assert!(p.browse("/Backupator/Photos").unwrap().has_backup());
+    assert!(!p.browse("/Backupator").unwrap().has_backup());
+    assert!(p.browse("Backupator/../etc").is_err());
+    assert!(p.create_folder("a/./b").is_err());
+}

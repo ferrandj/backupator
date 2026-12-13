@@ -432,7 +432,8 @@ fn google_drive_account_and_backup_through_the_api() {
     assert!(fake.file_count() > 3);
     let target = t.path().join("restored");
     app.ok("POST", &format!("/api/jobs/{id}/restore"), Some(json!({"snapshot": "latest", "target": target})));
-    assert_eq!(app.last_run()["status"], "success");
+    let run = app.last_run();
+    assert_eq!(run["status"], "success", "{run}");
     assert_same_tree(&src, &target);
     app.ok("POST", &format!("/api/jobs/{id}/check"), Some(json!({"deep": true})));
     assert_eq!(app.last_run()["status"], "success");
@@ -514,4 +515,26 @@ fn proton_drive_account_and_backup_through_the_api() {
     app.ok("DELETE", &format!("/api/jobs/{id}"), None);
     app.ok("DELETE", &format!("/api/accounts/{acc_id}"), None);
     assert!(!config.exists());
+}
+
+#[test]
+fn browse_and_create_folders_of_an_account() {
+    let (_fake, api) = fake_pcloud::start();
+    let t = tempfile::tempdir().unwrap();
+    let app = start(&t.path().join("data"), None);
+    let acc = app.ok("POST", "/api/accounts/pcloud", Some(json!({"region": api, "username": fake_pcloud::USER, "password": fake_pcloud::PASSWORD})));
+    let id = acc["account"]["id"].as_str().unwrap().to_string();
+    let root = app.ok("GET", &format!("/api/accounts/{id}/folders"), None);
+    assert_eq!(root["path"], "/");
+    assert_eq!(root["parent"], Value::Null);
+    let missing = app.ok("GET", &format!("/api/accounts/{id}/folders?path=%2FBackupator%2FPhotos"), None);
+    assert_eq!(missing["exists"], false);
+    assert_eq!(missing["parent"], "/Backupator");
+    let made = app.ok("POST", &format!("/api/accounts/{id}/folders"), Some(json!({"path": "/Backupator/Photos"})));
+    assert_eq!(made["exists"], true);
+    assert_eq!(made["has_backup"], false);
+    assert_eq!(app.ok("GET", &format!("/api/accounts/{id}/folders?path=Backupator"), None)["dirs"], json!(["Photos"]));
+    assert!(app.err("POST", &format!("/api/accounts/{id}/folders"), Some(json!({"path": "/"}))).contains("name"));
+    assert!(app.err("POST", &format!("/api/accounts/{id}/folders"), Some(json!({"path": "/a/../b"}))).contains("invalid"));
+    assert!(app.err("GET", "/api/accounts/nope/folders", None).contains("not found"));
 }

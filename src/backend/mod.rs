@@ -55,6 +55,41 @@ pub trait Backend: Send + Sync {
     fn describe(&self) -> String;
 }
 
+/// What a folder of a storage holds, to choose where a backup goes.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct FolderListing {
+    /// False when the folder does not exist (yet): it is created by the first backup.
+    pub exists: bool,
+    pub dirs: Vec<String>,
+    pub files: Vec<String>,
+}
+
+impl FolderListing {
+    /// A Backupator backup lives here (its `config` object is at the top of the folder).
+    pub fn has_backup(&self) -> bool {
+        self.files.iter().any(|f| f == "config")
+    }
+}
+
+/// Browsing a storage account from its root (paths like `Backupator/Photos`; `""` is the root).
+pub trait Folders: Send + Sync {
+    fn browse(&self, path: &str) -> Result<FolderListing>;
+    /// Create a folder and its parents; nothing happens if it exists.
+    fn create_folder(&self, path: &str) -> Result<()>;
+}
+
+/// A folder path from the root of a storage, checked: no `.` or `..`, no control characters, sane length.
+pub fn folder_path(p: &str) -> Result<String> {
+    let parts: Vec<&str> = p.split('/').map(str::trim).filter(|s| !s.is_empty()).collect();
+    for part in &parts {
+        if *part == "." || *part == ".." || part.chars().any(char::is_control) || part.len() > 255 {
+            anyhow::bail!(Permanent(format!("invalid folder name {part:?}")));
+        }
+    }
+    anyhow::ensure!(parts.len() <= 32, "folder too deep");
+    Ok(parts.join("/"))
+}
+
 impl<T: Backend + ?Sized> Backend for Arc<T> {
     fn put(&self, path: &str, data: &[u8]) -> Result<()> {
         (**self).put(path, data)

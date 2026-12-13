@@ -197,3 +197,23 @@ fn command_line_backup_and_restore_with_the_device_login() {
     assert!(!err.contains(REFRESH) && !err.contains(CLIENT_SECRET), "no secret on the terminal");
     assert_same_tree(&src, &target);
 }
+
+#[test]
+fn browse_and_create_folders() {
+    use backupator::backend::Folders;
+    let (_f, api) = fake_gdrive::start();
+    let g = GDrive::browser(creds(&api));
+    assert!(g.browse("").unwrap().exists);
+    assert!(!g.browse("Backupator/Photos").unwrap().exists);
+    g.create_folder("/Backupator/Photos").unwrap();
+    g.create_folder("Backupator/Photos").unwrap();
+    g.create_folder("Backupator/Docs").unwrap();
+    assert_eq!(GDrive::browser(creds(&api)).browse("").unwrap().dirs, vec!["Backupator"], "no duplicate folder");
+    assert_eq!(GDrive::browser(creds(&api)).browse("Backupator").unwrap().dirs, vec!["Docs", "Photos"]);
+    let b: Arc<dyn Backend> = Arc::new(GDrive::new(creds(&api), "Backupator/Photos").unwrap());
+    Repo::open_or_init(b, MasterKey::generate(), None).unwrap();
+    let fresh = GDrive::browser(creds(&api));
+    assert!(fresh.browse("Backupator/Photos").unwrap().has_backup());
+    assert!(!fresh.browse("Backupator").unwrap().has_backup());
+    assert!(fresh.browse("../x").is_err());
+}

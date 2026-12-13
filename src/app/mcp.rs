@@ -465,6 +465,22 @@ pub fn tools() -> Vec<Value> {
             false,
         ),
         tool(
+            "browse_storage",
+            "Browse a storage account",
+            "List the sub-folders of a folder of a pCloud, Google Drive or Proton Drive account (path from its root, \"/\" for the root), to choose where a backup goes. has_backup tells whether a Backupator backup is already in that folder; exists is false for a folder that does not exist yet (the first backup creates it). Google Drive only shows Backupator the folders it created.",
+            obj(json!({"account_id": s("account id (see get_overview)"), "path": s("folder, e.g. /Backupator")}), &["account_id"]),
+            true,
+            false,
+        ),
+        tool(
+            "create_storage_folder",
+            "Create a folder in a storage account",
+            "Create a folder (and its parents) in a pCloud, Google Drive or Proton Drive account. Not needed before a backup (the first backup creates its folder), but useful to organise.",
+            obj(json!({"account_id": s("account id (see get_overview)"), "path": s("folder to create, e.g. /Backupator/Photos")}), &["account_id", "path"]),
+            false,
+            false,
+        ),
+        tool(
             "add_proton_account",
             "Connect Proton Drive (beta)",
             "Connect a Proton Drive account. BETA: Proton has no public API yet, Backupator goes through rclone's unofficial Proton client; tell the user. The password (and 2FA code, mailbox password) is used once to open a session and is not kept. If the account has two-factor authentication, ask the user for the current 6-digit code first and pass it as code. Proton may refuse logins for an hour after too many attempts: do not retry in a loop.",
@@ -616,6 +632,15 @@ async fn call_tool(m: &Mcp, name: &str, a: &Value) -> Result<Value, String> {
         "send_pcloud_code" => api(m, M::POST, "/api/accounts/pcloud/tfa/send", Some(a.clone())).await,
         "add_gdrive_account" => api(m, M::POST, "/api/accounts/gdrive", Some(json!({"client_id": arg_str(a, "client_id")?, "client_secret": arg_str(a, "client_secret")?, "name": a.get("name").and_then(Value::as_str).unwrap_or("")}))).await,
         "check_gdrive_login" => api(m, M::POST, "/api/accounts/gdrive/poll", Some(a.clone())).await,
+        "browse_storage" => {
+            let id = arg_str(a, "account_id")?;
+            let path = a.get("path").and_then(Value::as_str).unwrap_or("");
+            api(m, M::GET, &format!("/api/accounts/{}/folders?path={}", enc(id), enc(path)), None).await
+        }
+        "create_storage_folder" => {
+            let id = arg_str(a, "account_id")?;
+            api(m, M::POST, &format!("/api/accounts/{}/folders", enc(id)), Some(json!({"path": arg_str(a, "path")?}))).await
+        }
         "add_proton_account" => {
             let opt = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("").to_string();
             let body = json!({"username": arg_str(a, "username")?, "password": arg_str(a, "password")?, "code": opt("code"), "mailbox_password": opt("mailbox_password"), "name": opt("name")});

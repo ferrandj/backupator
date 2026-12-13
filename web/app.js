@@ -118,6 +118,43 @@ function folderPicker(input) {
   return wrap;
 }
 
+/** Browse a storage account (pCloud, Google Drive, Proton Drive) and pick or create the folder of a backup. */
+function remoteFolderPicker(accountId, provider, input) {
+  const list = h('div', { class: 'browser' });
+  const status = h('div', { class: 'help' });
+  const name = h('input', { type: 'text', placeholder: 'Nom du nouveau dossier', class: 'new-folder' });
+  let here = '/';
+  const create = h('button', { type: 'button', class: 'small-btn', onclick: (e) => withBusy(e.target, async () => {
+    const n = name.value.trim();
+    if (!n) { name.focus(); return; }
+    const r = await api('POST', `/api/accounts/${accountId}/folders`, { path: `${here.replace(/\/$/, '')}/${n}` });
+    name.value = '';
+    show(r);
+    toast(`Dossier créé : ${r.path}`);
+  }) }, 'Créer');
+  name.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); create.click(); } });
+  function show(r) {
+    here = r.path;
+    input.value = r.path;
+    input.dispatchEvent(new Event('input'));
+    fill(list,
+      r.parent ? h('div', {}, h('a', { onclick: () => go(r.parent) }, '⬆ dossier parent')) : null,
+      r.dirs.length ? r.dirs.map((d) => h('div', {}, '📁 ', h('a', { onclick: () => go(`${r.path.replace(/\/$/, '')}/${d}`) }, d))) : h('div', { class: 'muted' }, r.exists ? 'Aucun sous-dossier' : 'Ce dossier n’existe pas encore'),
+    );
+    fill(status,
+      h('strong', {}, r.path), ' ',
+      r.has_backup ? h('span', { class: 'badge success' }, 'contient une sauvegarde Backupator') : null,
+      !r.exists ? h('span', { class: 'muted' }, ' — il sera créé à la première sauvegarde.') : null,
+      provider === 'gdrive' ? h('div', { class: 'small muted' }, 'Google Drive ne montre à Backupator que les dossiers qu’il a créés lui-même.') : null);
+  }
+  async function go(p) {
+    fill(list, h('div', { class: 'muted' }, 'Chargement…'));
+    try { show(await api('GET', `/api/accounts/${accountId}/folders?path=${encodeURIComponent(p)}`)); } catch (e) { fill(list, h('div', { class: 'muted' }, e.message)); }
+  }
+  go(input.value.trim() || '/');
+  return h('div', { class: 'remote-picker' }, status, list, h('div', { class: 'row' }, h('div', { style: 'flex:1' }, name), create));
+}
+
 // ------------------------------------------------------------------------------------------------ data refresh
 
 async function refreshSettings() {
@@ -296,8 +333,17 @@ function jobForm(job) {
   f.day.value = sc.day;
   f.hours.value = sc.hours;
   f.compression.value = [0, 3, 6, 12, 19].includes(j.compression) ? j.compression : 6;
-  const pcloudBox = h('div', {}, accountLabel, f.account, noAccount, folderLabel, f.folder, h('div', { class: 'help' }, 'Un dossier par sauvegarde, par ex. /Backupator/Photos. Il peut déjà contenir une sauvegarde faite avec la même clé (sur un autre NAS par exemple).'));
-  const localBox = h('div', {}, h('label', {}, 'Dossier de destination (dans le conteneur)'), f.lpath);
+  const remotePicker = h('div', {});
+  const browseBtn = h('button', { type: 'button', class: 'browse-remote', onclick: () => {
+    if (!f.account.value) { toast('Choisissez d’abord un compte'); return; }
+    fill(remotePicker, remoteFolderPicker(f.account.value, f.dtype.value, f.folder));
+  } }, 'Parcourir');
+  f.account.addEventListener('change', () => fill(remotePicker));
+  f.dtype.addEventListener('change', () => fill(remotePicker));
+  const pcloudBox = h('div', {}, accountLabel, f.account, noAccount, folderLabel, h('div', { class: 'row' }, h('div', { style: 'flex:1' }, f.folder), browseBtn), remotePicker, h('div', { class: 'help' }, 'Un dossier par sauvegarde, par ex. /Backupator/Photos : tapez-le ou choisissez-le avec Parcourir. Il est créé s’il n’existe pas. Il peut déjà contenir une sauvegarde faite avec la même clé (sur un autre NAS par exemple).'));
+  const localPicker = h('div', {});
+  const localBox = h('div', {}, h('label', {}, 'Dossier de destination (dans le conteneur)'),
+    h('div', { class: 'row' }, h('div', { style: 'flex:1' }, f.lpath), h('button', { type: 'button', onclick: () => fill(localPicker, folderPicker(f.lpath)) }, 'Parcourir')), localPicker);
   const schedBox = h('div', {});
   const srcPicker = h('div', {});
   const sync = () => {

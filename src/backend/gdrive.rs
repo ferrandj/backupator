@@ -195,6 +195,12 @@ fn q_escape(s: &str) -> String {
 }
 
 impl GDrive {
+    /// A client to browse the drive (no backup folder).
+    pub fn browser(creds: Credentials) -> Self {
+        let agent = agent_for(&creds.api);
+        Self { creds, root: String::new(), agent, access: Mutex::new(None), dirs: Mutex::new(HashMap::new()), files: Mutex::new(HashMap::new()) }
+    }
+
     pub fn new(creds: Credentials, root: &str) -> Result<Self> {
         let root = clean(root);
         if root.is_empty() {
@@ -366,6 +372,28 @@ impl GDrive {
             return Err(google_error(status, &v, rel));
         }
         Ok(resp.body_mut().with_config().limit(1 << 30).read_to_vec()?)
+    }
+}
+
+/// With the `drive.file` permission Google only shows Backupator the folders and files it created itself.
+impl super::Folders for GDrive {
+    fn browse(&self, path: &str) -> Result<super::FolderListing> {
+        let p = super::folder_path(path)?;
+        let Some(id) = self.dir_id(&p, false)? else { return Ok(super::FolderListing::default()) };
+        let mut out = super::FolderListing { exists: true, ..Default::default() };
+        for f in self.query(&format!("'{}' in parents and trashed = false", q_escape(&id)), &format!("folder {p}"))? {
+            let Some(name) = f.get("name").and_then(Value::as_str) else { continue };
+            if f.get("mimeType").and_then(Value::as_str) == Some(FOLDER) { out.dirs.push(name.to_string()) } else { out.files.push(name.to_string()) }
+        }
+        out.dirs.sort();
+        out.dirs.dedup();
+        out.files.sort();
+        out.files.dedup();
+        Ok(out)
+    }
+
+    fn create_folder(&self, path: &str) -> Result<()> {
+        self.dir_id(&super::folder_path(path)?, true).map(|_| ())
     }
 }
 

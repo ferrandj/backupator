@@ -66,7 +66,7 @@ function hashTree(root) {
 // A tiny pCloud for the two-factor login screens (the Rust tests cover the protocol in depth).
 function miniPcloud() {
   const http = require('http');
-  const seen = { sms: 0 };
+  const seen = { sms: 0, folders: new Set(['/', '/Backupator', '/Backupator/Anciennes']), files: new Set(['/Backupator/Anciennes/config']) };
   const srv = http.createServer((req, res) => {
     let body = '';
     req.on('data', (d) => { body += d; });
@@ -75,6 +75,14 @@ function miniPcloud() {
       const method = req.url.split('?')[0].slice(1);
       const send = (v) => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(v)); };
       if (method === 'userinfo' && q.auth === 'tok') return send({ result: 0, email: 'tfa@example.com', quota: 10e9, usedquota: 1e9 });
+      if (method === 'userinfo' && q.username === 'plain@example.com') return send({ result: 0, auth: 'tok', email: 'plain@example.com', quota: 10e9, usedquota: 1e9 });
+      if (method === 'listfolder') {
+        const p = q.path === '/' ? '/' : q.path.replace(/\/$/, '');
+        if (!seen.folders.has(p)) return send({ result: 2005, error: 'Directory does not exist.' });
+        const kids = (set, isfolder) => [...set].filter((x) => x !== '/' && x.slice(0, x.lastIndexOf('/')) === (p === '/' ? '' : p)).map((x) => ({ name: x.slice(x.lastIndexOf('/') + 1), isfolder }));
+        return send({ result: 0, metadata: { name: p, isfolder: true, contents: [...kids(seen.folders, true), ...kids(seen.files, false)] } });
+      }
+      if (method === 'createfolderifnotexists') { seen.folders.add(q.path); return send({ result: 0, metadata: { name: q.path, isfolder: true } }); }
       if (method === 'userinfo') return send({ result: 1022, error: "Please provide 'code'." });
       if (method === 'login') return send({ result: 2297, token: 'login-tok', tfatype: 1, hasdevices: true });
       if (method === 'tfa_sendcodeviasms') { seen.sms++; return send({ result: 0, phonedata: { countrycode: 33, msisdn: '6*****78' } }); }
@@ -227,6 +235,57 @@ test.describe('Backupator UI', () => {
     // reopening the form: nothing typed before is still there
     await page.locator('.provider[data-provider="proton"]').click();
     await expect(dialog.locator('input[type=password]').first()).toHaveValue('');
+  });
+
+  test('choosing the folder of a backup by browsing the storage, and creating one', async ({ page }) => {
+    const pc = await miniPcloud();
+    app = await startApp();
+    try {
+      await page.goto(app.base);
+      await page.getByRole('button', { name: 'Providers' }).click();
+      await page.locator('.provider[data-provider="pcloud"]').click();
+      const dialog = page.locator('#dialog');
+      await dialog.locator('select').evaluate((sel, url) => { const o = document.createElement('option'); o.value = url; o.textContent = 'test'; sel.append(o); sel.value = url; }, pc.url);
+      await dialog.getByPlaceholder('e-mail du compte pCloud').fill('plain@example.com');
+      await dialog.locator('input[type=password]').fill('secret');
+      await dialog.getByRole('button', { name: 'Se connecter' }).click();
+      await expect(dialog).toBeHidden();
+      expect((await page.request.post(`${app.base}/api/keys`, { data: { name: 'k' }, headers: { 'X-Backupator': '1' } })).ok()).toBeTruthy();
+      await page.reload();
+      await page.click('#tabs button[data-tab=jobs]');
+      await page.click('text=+ Nouvelle sauvegarde');
+      const docs = path.join(app.dir, 'docs');
+      fs.mkdirSync(docs);
+      await dialog.locator('input[placeholder=Photos]').fill('Docs');
+      await dialog.locator('input[type=text]').nth(1).fill(docs);
+      const folder = dialog.locator('input[type=text]').nth(2);
+      await expect(folder).toHaveValue('/Backupator/');
+      await dialog.locator('button.browse-remote').click();
+      const picker = dialog.locator('.remote-picker');
+      await expect(picker).toContainText('/Backupator');
+      await expect(picker.getByText('Anciennes')).toBeVisible();
+      // a folder with a backup is marked
+      await picker.getByText('Anciennes').click();
+      await expect(picker).toContainText('contient une sauvegarde Backupator');
+      await expect(folder).toHaveValue('/Backupator/Anciennes');
+      await picker.getByText('dossier parent').click();
+      await expect(folder).toHaveValue('/Backupator');
+      // create a folder and land in it
+      await picker.getByPlaceholder('Nom du nouveau dossier').fill('Documents');
+      await picker.getByRole('button', { name: 'Créer' }).click();
+      await expect(folder).toHaveValue('/Backupator/Documents');
+      expect(pc.seen.folders.has('/Backupator/Documents')).toBe(true);
+      await expect(picker).toContainText('Aucun sous-dossier');
+      // a folder that does not exist yet is announced, not refused
+      await folder.fill('/Backupator/Plus tard');
+      await dialog.locator('button.browse-remote').click();
+      await expect(picker).toContainText('il sera créé à la première sauvegarde');
+      await dialog.locator('button.primary').click();
+      await expect(dialog).toBeHidden();
+      await expect(page.locator('#tab-jobs')).toContainText('→ pCloud (tfa@example.com) /Backupator/Plus tard');
+    } finally {
+      pc.srv.close();
+    }
   });
 
   test('MCP tab: create a token, use it, revoke it', async ({ page }) => {

@@ -380,6 +380,52 @@ impl Rclone {
     }
 }
 
+impl Rclone {
+    /// A client to browse the remote from its root (no backup folder).
+    pub fn browser(rcd: Arc<Rcd>, fs: &str, label: &str, tmp: &Path) -> Self {
+        Self { rcd, fs: fs.to_string(), root: String::new(), label: label.to_string(), tmp: tmp.to_path_buf(), timeout: CALL_TIMEOUT }
+    }
+}
+
+impl super::Folders for Rclone {
+    fn browse(&self, path: &str) -> Result<super::FolderListing> {
+        let p = super::folder_path(path)?;
+        let remote = if self.root.is_empty() {
+            p
+        } else if p.is_empty() {
+            self.root.clone()
+        } else {
+            format!("{}/{p}", self.root)
+        };
+        let v = match self.rcd.call(
+            "operations/list",
+            json!({ "fs": self.fs, "remote": remote, "opt": { "noModTime": true, "noMimeType": true } }),
+            self.timeout,
+        ) {
+            Ok(v) => v,
+            Err(e) if super::is_not_found(&e) => return Ok(super::FolderListing::default()),
+            Err(e) => return Err(e),
+        };
+        let mut out = super::FolderListing { exists: true, ..Default::default() };
+        for i in v.get("list").and_then(Value::as_array).into_iter().flatten() {
+            let Some(name) = i.get("Name").and_then(Value::as_str) else { continue };
+            if i.get("IsDir").and_then(Value::as_bool).unwrap_or(false) { out.dirs.push(name.to_string()) } else { out.files.push(name.to_string()) }
+        }
+        out.dirs.sort();
+        out.files.sort();
+        Ok(out)
+    }
+
+    fn create_folder(&self, path: &str) -> Result<()> {
+        let p = super::folder_path(path)?;
+        if p.is_empty() {
+            return Ok(());
+        }
+        let remote = if self.root.is_empty() { p } else { format!("{}/{p}", self.root) };
+        self.rcd.call("operations/mkdir", json!({ "fs": self.fs, "remote": remote }), self.timeout).map(|_| ())
+    }
+}
+
 impl Backend for Rclone {
     fn put(&self, path: &str, data: &[u8]) -> Result<()> {
         let local = self.tmp_file();

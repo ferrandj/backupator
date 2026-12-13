@@ -105,6 +105,7 @@ fn api_routes() -> Router<Arc<AppState>> {
         .route("/api/accounts/gdrive", post(add_gdrive))
         .route("/api/accounts/gdrive/poll", post(gdrive_poll))
         .route("/api/accounts/proton", post(add_proton))
+        .route("/api/accounts/{id}/folders", get(account_folders).post(create_account_folder))
         .route("/api/accounts/{id}", delete(delete_account))
         .route("/api/keys", post(generate_key))
         .route("/api/keys/import", post(import_key))
@@ -462,6 +463,40 @@ async fn delete_account(State(st): S, AxPath(id): AxPath<String>) -> ApiResult {
         let _ = std::fs::remove_file(&config);
     }
     Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct FolderQ {
+    #[serde(default)]
+    path: String,
+}
+
+/// A folder of an account's storage: its sub-folders, and whether a backup is already there.
+fn folder_view(path: &str, l: &crate::backend::FolderListing) -> Value {
+    let parent = path.rsplit_once('/').map(|(p, _)| format!("/{p}")).or_else(|| (!path.is_empty()).then(|| "/".to_string()));
+    json!({ "path": format!("/{path}"), "parent": parent, "exists": l.exists, "dirs": l.dirs, "has_backup": l.has_backup() })
+}
+
+async fn account_folders(State(st): S, AxPath(id): AxPath<String>, Query(q): Query<FolderQ>) -> ApiResult {
+    let v = blocking(move || {
+        let path = crate::backend::folder_path(&q.path)?;
+        let l = st.store.folders(&id)?.browse(&path)?;
+        Ok(folder_view(&path, &l))
+    })
+    .await?;
+    Ok(Json(v))
+}
+
+async fn create_account_folder(State(st): S, AxPath(id): AxPath<String>, Json(q): Json<FolderQ>) -> ApiResult {
+    let v = blocking(move || {
+        let path = crate::backend::folder_path(&q.path)?;
+        ensure!(!path.is_empty(), "give the folder a name");
+        let f = st.store.folders(&id)?;
+        f.create_folder(&path)?;
+        Ok(folder_view(&path, &f.browse(&path)?))
+    })
+    .await?;
+    Ok(Json(v))
 }
 
 #[derive(Deserialize)]

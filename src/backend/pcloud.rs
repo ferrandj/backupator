@@ -332,6 +332,33 @@ fn normalize_root(root: &str) -> Result<String> {
     Ok(format!("/{}", parts.join("/")))
 }
 
+impl super::Folders for PCloud {
+    fn browse(&self, path: &str) -> Result<super::FolderListing> {
+        let full = format!("/{}", super::folder_path(path)?);
+        let v = match self.call("listfolder", &[("path", &full)], &full) {
+            Ok(v) => v,
+            Err(e) if super::is_not_found(&e) => return Ok(super::FolderListing::default()),
+            Err(e) => return Err(e),
+        };
+        let mut out = super::FolderListing { exists: true, ..Default::default() };
+        for e in v.pointer("/metadata/contents").and_then(Value::as_array).into_iter().flatten() {
+            let Some(name) = e.get("name").and_then(Value::as_str) else { continue };
+            if e.get("isfolder").and_then(Value::as_bool).unwrap_or(false) { out.dirs.push(name.to_string()) } else { out.files.push(name.to_string()) }
+        }
+        out.dirs.sort();
+        out.files.sort();
+        Ok(out)
+    }
+
+    fn create_folder(&self, path: &str) -> Result<()> {
+        let p = super::folder_path(path)?;
+        if p.is_empty() {
+            return Ok(());
+        }
+        self.ensure_dir(&format!("/{p}"))
+    }
+}
+
 impl Backend for PCloud {
     fn put(&self, rel: &str, data: &[u8]) -> Result<()> {
         let full = self.full(rel);

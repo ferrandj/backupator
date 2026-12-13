@@ -219,6 +219,7 @@ fn proton_drive_tool_checks_its_arguments() {
     let (_, tok) = app.store.add_mcp_token("Claude").unwrap();
     let list = app.rpc(&tok, "tools/list", json!({})).to_string();
     assert!(list.contains("add_proton_account") && list.contains("BETA"));
+    assert!(list.contains("browse_storage") && list.contains("create_storage_folder"));
     let r = app.rpc(&tok, "tools/call", json!({"name": "add_proton_account", "arguments": {"username": "me@proton.me"}})).to_string();
     assert!(r.contains("password"), "{r}");
     let r = app.rpc(&tok, "tools/call", json!({"name": "add_proton_account", "arguments": {"username": " ", "password": "x"}})).to_string();

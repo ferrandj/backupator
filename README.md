@@ -91,7 +91,8 @@ tests (see [Releases & CI](#releases--ci)).
       client, then a code to enter on Google's page).
       Or **Proton Drive (beta)**: see [Proton Drive](#proton-drive-beta) below.
    3. **Sauvegardes** → *Nouvelle sauvegarde*: a folder (`/sources/photo`), a destination (pCloud, Google Drive or Proton Drive) and
-      a folder there (`/Backupator/Photos`),
+      a folder there (`/Backupator/Photos`: type it, or *Parcourir* to browse the account, see which folders already
+      hold a backup and create one; a folder that does not exist is created by the first backup),
       the key, and a schedule (every day at 02:30, every week, every N hours, or any cron expression). Create as many
       backups as you have folders; several can share a key and an account.
    4. *Sauvegarder maintenant* for the first backup, or wait for the schedule.

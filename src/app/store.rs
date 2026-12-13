@@ -8,6 +8,7 @@
 //! cache/            local cache of the repositories' indexes (rebuilt automatically if lost)
 //! ```
 
+use crate::backend::Folders;
 use crate::backend::gdrive::{self, GDrive};
 use crate::backend::local::{LocalBackend, write_atomic};
 use crate::backend::pcloud::{Credentials, PCloud, TokenKind};
@@ -337,6 +338,22 @@ impl Store {
             Destination::Local { path } => {
                 ensure!(Path::new(path).is_absolute(), "the destination folder must be an absolute path");
                 Arc::new(Retry::new(LocalBackend::new(path)))
+            }
+        })
+    }
+
+    /// Browse an account's storage from its root, to choose or create the folder of a backup.
+    pub fn folders(&self, account_id: &str) -> Result<Box<dyn Folders>> {
+        let s = self.get();
+        let a = s.accounts.iter().find(|a| a.id == account_id).ok_or_else(|| anyhow!("account not found"))?;
+        Ok(match a.provider {
+            Provider::Pcloud => Box::new(PCloud::new(a.creds(), "/")?),
+            Provider::Gdrive => Box::new(GDrive::browser(a.gdrive_creds())),
+            Provider::Proton => {
+                let config = self.proton_config(&a.id)?;
+                ensure!(config.exists(), "the Proton Drive session is missing: connect the account again");
+                let fs = format!("{}:", rclone::REMOTE);
+                Box::new(Rclone::browser(self.proton_rcd(&a.id)?, &fs, "Proton Drive", &self.cache_dir().join("rclone-tmp")))
             }
         })
     }

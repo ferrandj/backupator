@@ -30,7 +30,7 @@ Change the Dockerfile, the entrypoint or anything about `/data` → run the cont
 | `src/backup.rs` | Scan, keyed FastCDC chunking, dedup, packs, upload pool, pending-packs journal (resume) |
 | `src/restore.rs` | Resumable restore: `.name.bkp-part` files, journal in `<target>/.backupator-restore/`, pack cache, compare phase |
 | `src/check.rs` | Quick and deep verification of a destination |
-| `src/backend/` | `Backend` trait, `Retry`, `local.rs` (atomic writes), `pcloud.rs` (pCloud HTTP API), `gdrive.rs` (Google Drive API v3), `rclone.rs` (Proton Drive through `rclone rcd`) |
+| `src/backend/` | `Backend` trait, `Folders` (browse/create folders of an account from its root, for the folder picker), `Retry`, `local.rs` (atomic writes), `pcloud.rs` (pCloud HTTP API), `gdrive.rs` (Google Drive API v3), `rclone.rs` (Proton Drive through `rclone rcd`) |
 | `src/app/` | Web app: `store.rs` (settings, keys in `/data`), `runner.rs` (one task at a time, history), `schedule.rs` (cron, catch-up), `server.rs` (axum routes, auth, CSRF header, CSP), `mcp.rs` (MCP server on `/mcp`: tokens, JSON-RPC, tools) |
 | `src/main.rs` | CLI: `serve`, `keygen`, `snapshots`, `restore`, `backup`, `check` |
 | `web/` | Static UI (vanilla JS, French), embedded in the binary with `include_str!` |

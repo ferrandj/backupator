@@ -276,3 +276,23 @@ fn errors_are_sorted_without_being_fooled_by_object_names() {
     assert!(rclone::explain("Human verification (Code=9001)").contains("captcha"));
     assert!(!rclone::explain("failed on packs/40/401abc").contains("hour"));
 }
+
+#[test]
+fn browse_and_create_folders() {
+    use backupator::backend::Folders;
+    let s = setup();
+    let fs = format!("{REMOTE}:{}", s.store.display());
+    let b = Rclone::browser(s.rcd(), &fs, "Proton Drive", &s.tmp);
+    assert!(b.browse("").unwrap().exists);
+    assert!(!b.browse("Backupator/Photos").unwrap().exists);
+    b.create_folder("/Backupator/Photos/").unwrap();
+    b.create_folder("Backupator/Photos").unwrap();
+    b.create_folder("Backupator/Docs").unwrap();
+    assert!(s.file("Backupator/Photos").is_dir());
+    assert_eq!(b.browse("Backupator").unwrap().dirs, vec!["Docs", "Photos"]);
+    let repo_backend: Arc<dyn Backend> = Arc::new(s.backend("Backupator/Photos"));
+    Repo::open_or_init(repo_backend, MasterKey::generate(), None).unwrap();
+    assert!(b.browse("Backupator/Photos").unwrap().has_backup());
+    assert!(!b.browse("Backupator").unwrap().has_backup());
+    assert!(b.browse("Backupator/..").is_err());
+}
