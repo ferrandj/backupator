@@ -157,7 +157,11 @@ fn login_one(api: &str, username: &str, password: &str) -> Result<Login> {
         }
         (code, msg) => bail!(Permanent(format!("pCloud refused the login ({code} {msg})"))),
     }
-    let v = post_form(api, "login", &[("username", username), ("password", password), ("deviceid", "backupator"), ("logout", "1")])?;
+    // The same fields as pCloud's web app: with two-factor authentication on, pCloud wants to know the device type
+    // (os 4 = web) before it starts the code check, and answers 1149 "Please provide 'os'" without it.
+    let fields =
+        [("username", username), ("password", password), ("deviceid", "backupator"), ("logout", "1"), ("os", "4"), ("osversion", "0.0.0"), ("language", "en")];
+    let v = post_form(api, "login", &fields)?;
     match code_of(&v) {
         (0, _) => {
             let token = v.get("auth").and_then(Value::as_str).context("pCloud: no auth token returned")?;

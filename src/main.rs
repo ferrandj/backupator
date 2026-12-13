@@ -238,6 +238,8 @@ fn serve() -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     rt.block_on(async move {
         let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await.with_context(|| format!("cannot listen on port {port}"))?;
+        // PORT=0 lets the system choose (the browser tests read the port from this line).
+        let port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
         log::info(&format!("listening on http://0.0.0.0:{port}"));
         axum::serve(listener, server::router(state))
             .with_graceful_shutdown(async {

@@ -8,20 +8,37 @@ const path = require('path');
 const crypto = require('crypto');
 
 const BIN = process.env.BACKUPATOR_BIN || path.join(__dirname, '..', 'target', 'debug', 'backupator');
-let nextPort = 18200 + (process.pid % 500) * 5;
 
 async function startApp(env = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bkp-e2e-'));
-  const port = nextPort++;
-  const proc = spawn(BIN, ['serve'], { env: { ...process.env, DATA_DIR: path.join(dir, 'data'), PORT: String(port), TZ: 'Europe/Paris', ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+  // PORT=0: the app takes a free port and logs it, so parallel tests never talk to each other's app
+  const proc = spawn(BIN, ['serve'], { env: { ...process.env, DATA_DIR: path.join(dir, 'data'), PORT: '0', TZ: 'Europe/Paris', ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
   let log = '';
-  proc.stderr.on('data', (d) => { log += d; });
+  const port = await new Promise((resolve, reject) => {
+    const seen = (d) => {
+      log += d;
+      const m = /listening on http:\/\/[^:]+:(\d+)/.exec(log);
+      if (m) resolve(Number(m[1]));
+    };
+    proc.stdout.on('data', seen);
+    proc.stderr.on('data', seen);
+    proc.on('exit', () => reject(new Error(`the app stopped: ${log}`)));
+    setTimeout(() => reject(new Error(`the app did not start: ${log}`)), 15000);
+  });
   const base = `http://127.0.0.1:${port}`;
   for (let i = 0; i < 100; i++) {
     try { if ((await fetch(`${base}/healthz`)).ok) break; } catch { /* not yet */ }
-    await new Promise((r) => setTimeout(r, 100));
+    await new Promise((r) => setTimeout(r, 50));
   }
   return { dir, base, proc, log: () => log };
+}
+
+/** Type the restore destination once the folder list has loaded (a list arriving later redraws the panel). */
+async function fillRestoreTarget(page, value) {
+  await expect(page.locator('#tab-restore .browser')).toBeVisible();
+  const input = page.locator('#restore-target');
+  await input.fill(value);
+  await expect(input).toHaveValue(value);
 }
 
 function makeSource(dir) {
@@ -163,6 +180,9 @@ test.describe('Backupator UI', () => {
       await page.click('#tabs button[data-tab=jobs]');
       await page.click('text=+ Nouvelle sauvegarde');
       await dialog.locator('input[placeholder=Photos]').fill('Docs');
+      const docs = path.join(app.dir, 'docs');
+      fs.mkdirSync(docs);
+      await dialog.locator('input[type=text]').nth(1).fill(docs);
       await dialog.locator('select').first().selectOption('pcloud');
       await expect(dialog).toContainText('Aucun compte pCloud');
       await dialog.locator('select').first().selectOption('gdrive');
@@ -170,7 +190,7 @@ test.describe('Backupator UI', () => {
       await expect(dialog.locator('select').nth(1).locator('option')).toHaveText(['someone@gmail.com']);
       await dialog.locator('button.primary').click();
       await expect(dialog).toBeHidden();
-      await expect(page.locator('#tab-jobs')).toContainText('/sources → Google Drive (someone@gmail.com) /Backupator');
+      await expect(page.locator('#tab-jobs')).toContainText(`${docs} → Google Drive (someone@gmail.com) /Backupator`);
     } finally {
       g.srv.close();
     }
@@ -266,7 +286,7 @@ test.describe('Backupator UI', () => {
     await expect(page.getByText('📄 notes.txt')).toBeVisible();
     await page.click('text=racine');
     const target = path.join(app.dir, 'restore', 'all');
-    await page.locator('#tab-restore input[type=text]').fill(target);
+    await fillRestoreTarget(page, target);
     await page.click('#tab-restore button.primary');
     await page.click('#tabs button[data-tab=history]');
     await expect(page.locator('#tab-history td').filter({ hasText: 'Restauration' })).toBeVisible({ timeout: 30_000 });
@@ -279,7 +299,7 @@ test.describe('Backupator UI', () => {
     await page.click('text=📁 2025');
     await page.locator('.browser div', { hasText: 'été' }).locator('input[type=checkbox]').check();
     const part = path.join(app.dir, 'restore', 'part');
-    await page.locator('#tab-restore input[type=text]').fill(part);
+    await fillRestoreTarget(page, part);
     await page.click('#tab-restore button.primary');
     await expect.poll(() => fs.existsSync(path.join(part, '2025', 'été', 'plage.jpg')), { timeout: 30_000 }).toBe(true);
     expect(fs.existsSync(path.join(part, 'readme.txt'))).toBe(false);
@@ -299,6 +319,8 @@ test.describe('Backupator UI', () => {
     const job = (await (await fetch(`${first.base}/api/jobs`, { method: 'POST', headers: h, body: JSON.stringify({ name: 'Photos', source: src, key_id: key.id, destination: { type: 'local', path: dest } }) })).json()).job;
     await fetch(`${first.base}/api/jobs/${job.id}/run`, { method: 'POST', headers: h });
     await expect.poll(async () => (await (await fetch(`${first.base}/api/history`)).json()).runs.length, { timeout: 30_000 }).toBe(1);
+    const firstRun = (await (await fetch(`${first.base}/api/history`)).json()).runs[0];
+    expect(firstRun.status, firstRun.message).toBe('success');
     first.proc.kill();
 
     // NAS 2: import the protected key, point a job at the same destination, restore
@@ -330,7 +352,7 @@ test.describe('Backupator UI', () => {
     await page.click('text=Restaurer…');
     await page.locator('tr.clickable').first().click();
     const target = path.join(app.dir, 'restored');
-    await page.locator('#tab-restore input[type=text]').fill(target);
+    await fillRestoreTarget(page, target);
     await page.click('#tab-restore button.primary');
     await expect.poll(() => fs.existsSync(target) && JSON.stringify(hashTree(target)) === JSON.stringify(hashTree(src)), { timeout: 30_000 }).toBe(true);
   });

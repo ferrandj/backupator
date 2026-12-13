@@ -430,7 +430,7 @@ function renderRestore() {
           h('span', { class: 'muted small', style: 'margin-left:auto' }, e.kind === 'Dir' ? `${e.files} fichiers · ${fmtBytes(e.size)}` : fmtBytes(e.size)));
       }) : h('div', { class: 'muted' }, 'Dossier vide'));
     const job = s.jobs.find((j) => j.job.id === R.job).job;
-    const target = h('input', { type: 'text', value: R.target || `/restore/${job.name.replace(/[^\p{L}\p{N}_-]+/gu, '-')}-${R.snap.name.slice(0, 15)}` });
+    const target = h('input', { type: 'text', id: 'restore-target', value: R.target || `/restore/${job.name.replace(/[^\p{L}\p{N}_-]+/gu, '-')}-${R.snap.name.slice(0, 15)}` });
     target.oninput = () => { R.target = target.value; };
     const overwrite = h('input', { type: 'checkbox' });
     const picker = h('div', {});
@@ -449,7 +449,14 @@ function renderRestore() {
         refreshStatus();
       }) }, 'Restaurer'))));
   }
+  // A list arriving while the destination is being typed redraws the panel: keep the focus and the cursor there.
+  const typing = document.activeElement && document.activeElement.id === 'restore-target' ? document.activeElement : null;
   fill(root, ...parts);
+  const again = typing && $('#restore-target');
+  if (again) {
+    again.focus();
+    again.setSelectionRange(typing.selectionStart, typing.selectionEnd);
+  }
 }
 
 // ------------------------------------------------------------------------------------------------ keys

@@ -452,6 +452,11 @@ pub mod fake_pcloud {
     /// `POST login` (what pCloud's web app uses): for a two-factor account, 2297 with the login token.
     async fn login_method(State(f): State<Arc<Fake>>, axum::extract::Form(q): axum::extract::Form<HashMap<String, String>>) -> Response {
         f.logins.fetch_add(1, Ordering::SeqCst);
+        // like the real pCloud: a two-factor account needs the device type (checked after the password)
+        let os_given = q.get("os").is_some_and(|o| !o.is_empty()) && q.contains_key("osversion");
+        if q.get("username").map(String::as_str) == Some(TFA_USER) && q.get("password").map(String::as_str) == Some(PASSWORD) && !os_given {
+            return err(1149, "Please provide 'os'.");
+        }
         match (q.get("username").map(String::as_str), q.get("password").map(String::as_str)) {
             (Some(TFA_USER), Some(PASSWORD)) => {
                 axum::Json(json!({"result": 2297, "error": "Two-factor authentication required.", "token": TFA_LOGIN_TOKEN, "tfatype": 1, "hasdevices": false}))
