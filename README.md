@@ -4,7 +4,7 @@
 
 # Backupator
 
-**Post-quantum encrypted, incremental backups of your NAS folders to pCloud or Google Drive.**
+**Post-quantum encrypted, incremental backups of your NAS folders to pCloud, Google Drive or Proton Drive (beta).**
 <br>
 Set it up once in a small web app, forget it, and restore anywhere with nothing but your key file.
 
@@ -89,7 +89,8 @@ tests (see [Releases & CI](#releases--ci)).
       (authenticator app, pCloud notification or SMS, or a recovery code).
       Or click the **Google Drive** logo: see [Google Drive](#google-drive) below (one-time setup of your own Google
       client, then a code to enter on Google's page).
-   3. **Sauvegardes** → *Nouvelle sauvegarde*: a folder (`/sources/photo`), a destination (pCloud or Google Drive) and
+      Or **Proton Drive (beta)**: see [Proton Drive](#proton-drive-beta) below.
+   3. **Sauvegardes** → *Nouvelle sauvegarde*: a folder (`/sources/photo`), a destination (pCloud, Google Drive or Proton Drive) and
       a folder there (`/Backupator/Photos`),
       the key, and a schedule (every day at 02:30, every week, every N hours, or any cron expression). Create as many
       backups as you have folders; several can share a key and an account.
@@ -131,6 +132,34 @@ approve the access on Google's page, and only the renewal token is kept in `/dat
 
 Folders are created as needed (`/Backupator/Photos` lives at *My Drive › Backupator › Photos*). Every upload is checked
 against the SHA-256 Google computes, and a damaged or duplicated file is replaced or removed.
+
+## Proton Drive (beta)
+
+Proton has **no public API for other applications yet** (its official SDK is announced, not available). Backupator
+goes through [rclone](https://rclone.org/protondrive/), which ships in the image and includes the most used,
+unofficial, Proton Drive client. It works, but a change on Proton's side can stop it until rclone is updated: for what
+matters, **keep a second destination** (pCloud, Google Drive, a disk). Backupator switches to the official SDK once
+there is one.
+
+**Providers** → Proton Drive: e-mail, password, the current two-factor code if the account has one (and, in
+*Compte à deux mots de passe*, the mailbox password of accounts with two passwords).
+
+What Backupator does to keep it as safe and reliable as the other destinations:
+
+- **The password is not kept.** It is used once to open a session; the password, the code and the mailbox password
+  are then erased from rclone's configuration, and the session is tried again without them: if Proton did not keep
+  it, the account is refused rather than storing the password. What stays is Proton's session, in
+  `/data/proton/<account>.conf` (0600, folder 0700). Like the pCloud and Google tokens, it gives access to the Proton
+  Drive: protect `/data`. *Retirer* erases it.
+- Your files are encrypted by Backupator **before** rclone sees them (Proton then encrypts them again).
+- **Every upload is read back and compared** byte for byte; a copy that differs is removed and sent again.
+- rclone runs as a separate process reachable only from inside the container, with a random password; one process
+  per account (rclone's Proton client must not share a session between processes).
+- Every call has a time limit: after too many logins, Proton answers "retry in an hour" and rclone would wait
+  silently; Backupator stops it, reports the error and tries again at the next run.
+
+If the session ends (password changed, session revoked on proton.me), backups fail with "connect Proton Drive
+again": remove the account and add it again (the backups stay; point the job to the new account).
 
 ## Manage it from Claude (MCP)
 
@@ -243,6 +272,10 @@ Other commands: `snapshots` (list the versions), `restore --snapshot <name>` (an
 From Google Drive: `-e GDRIVE_CLIENT_ID='…' -e GDRIVE_CLIENT_SECRET='…'` and `--gdrive /Backupator/Photos` instead of
 the `PCLOUD_*` variables and `--pcloud`; the command shows a code to enter on `google.com/device`.
 
+From Proton Drive: `-e PROTON_USERNAME='…' -e PROTON_PASSWORD='…'` (plus `-e PROTON_2FA=123456`, the current code,
+and `PROTON_MAILBOX_PASSWORD` if needed) and `--proton /Backupator/Photos`. The session lives in a private temporary
+folder for the duration of the command and is erased at the end.
+
 ## Check
 
 *Vérifier* on a backup confirms that every object it needs exists at the destination. *Vérification complète*
@@ -270,7 +303,8 @@ Backup ↔ restore must be 100 % reliable; this is what the tests prove on every
 ### What is in `/data`
 
 ```text
-settings.json     pCloud accounts (access tokens), backup jobs, key names    (0600)
+settings.json     accounts (pCloud and Google tokens), backup jobs, key names   (0600)
+proton/           Proton Drive sessions, one rclone config per account           (0700, files 0600)
 keys/<id>.key     the encryption keys                                        (0600)
 history.json      the last runs and their results
 schedule.json     when each schedule last ran (missed runs are caught up after downtime)
@@ -309,8 +343,11 @@ docker build -t backupator:test . && bash scripts/container-smoke.sh backupator:
 
 - **No pruning yet:** every version is kept forever at the destination (deduplication keeps that cheap, but the space
   is never reclaimed). Deleting old versions safely is the next feature.
-- **pCloud and Google Drive** for now (plus a local / mounted folder as a destination, used by the tests and useful for
-  a USB disk).
+- **pCloud, Google Drive and Proton Drive (beta)** for now (plus a local / mounted folder as a destination, used by the
+  tests and useful for a USB disk).
+- **Proton Drive is beta**: it relies on rclone's unofficial client (see [Proton Drive](#proton-drive-beta)). It is
+  tested through a real rclone with local storage and a fake rclone that damages, fails and hangs; logging in to Proton
+  itself cannot be tested without an account. Uploads are slower than elsewhere (each one is read back).
 - The pCloud and Google Drive clients are tested against fake servers that mirror the real APIs (pCloud's login and
   upload formats were checked against pCloud itself); use *Tester la destination* once after adding your account.
 - One task runs at a time (backups, restores and checks queue up), to spare the NAS's CPU, disk and bandwidth.

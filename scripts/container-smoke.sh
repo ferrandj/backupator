@@ -37,6 +37,10 @@ wait_idle() {
 }
 last_status() { curl -fsS "http://127.0.0.1:$PORT/api/history" | json 'd["runs"][0]["status"]'; }
 
+echo "== rclone (Proton Drive) is in the image, with the CA certificates it needs for TLS"
+docker run --rm --entrypoint rclone "$IMG" version | head -1 | grep -q '^rclone v' || fail "rclone missing from the image"
+docker run --rm --entrypoint sh "$IMG" -c 'test -s /etc/ssl/certs/ca-certificates.crt' || fail "CA certificates missing (rclone needs them)"
+
 echo "== start"
 run; wait_up
 curl -fs "http://127.0.0.1:$PORT/" | grep -q 'Backupator' || fail "web page not served"

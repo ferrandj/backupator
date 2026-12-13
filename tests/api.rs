@@ -449,3 +449,69 @@ fn browse_folders() {
     assert_eq!(v["dirs"], json!(["sub1", "sub2"]));
     assert!(app.err("GET", "/api/browse?path=relative", None).contains("absolute"));
 }
+
+/// Proton Drive goes through rclone: the account's session file is replaced here by an rclone remote on a local
+/// folder (no Proton account in tests); everything else is the real path: jobs, backup, restore, check, removal.
+#[test]
+fn proton_drive_account_and_backup_through_the_api() {
+    let t = tempfile::tempdir().unwrap();
+    let app = start(&t.path().join("data"), None);
+    assert!(app.err("POST", "/api/accounts/proton", Some(json!({"username": "", "password": "x"}))).contains("e-mail and the password"));
+    assert!(app.err("POST", "/api/accounts/proton", Some(json!({"username": "me@proton.me", "password": ""}))).contains("e-mail and the password"));
+
+    let store_dir = t.path().join("proton-store");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    let acc_id = "a1b2c3d4e5f6".to_string();
+    let config = app.store.proton_config(&acc_id).unwrap();
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(&config, format!("[proton]\ntype = alias\nremote = {}\n", store_dir.display())).unwrap();
+    assert!(app.store.proton_config("../x").is_err());
+    app.store
+        .update(|s| {
+            s.accounts.push(backupator::app::store::Account {
+                id: acc_id.clone(),
+                name: "Proton".into(),
+                provider: backupator::app::store::Provider::Proton,
+                api: "rclone".into(),
+                token: String::new(),
+                token_kind: Default::default(),
+                email: "me@proton.me".into(),
+                added: "2026-12-13T00:00:00Z".into(),
+                client_id: String::new(),
+                client_secret: String::new(),
+            });
+            Ok(())
+        })
+        .unwrap();
+    let settings = app.ok("GET", "/api/settings", None);
+    assert_eq!(settings["accounts"][0]["provider"], "proton");
+
+    let src = t.path().join("src");
+    edge_case_tree(&src, &mut Rng::new(35));
+    let key = app.ok("POST", "/api/keys", Some(json!({})))["key"]["id"].as_str().unwrap().to_string();
+    let wrong = json!({"type": "gdrive", "account_id": acc_id, "folder": "B"});
+    assert!(app.err("POST", "/api/jobs", Some(json!({"name": "x", "source": src, "key_id": key, "destination": wrong}))).contains("Google Drive account"));
+    let dest = json!({"type": "proton", "account_id": acc_id, "folder": "Backupator/NAS/"});
+    app.ok("POST", "/api/destinations/test", Some(json!({"destination": dest})));
+    let id =
+        app.ok("POST", "/api/jobs", Some(json!({"name": "nas", "source": src, "key_id": key, "destination": dest})))["job"]["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        app.store.job(&id).unwrap().destination,
+        backupator::app::store::Destination::Proton { account_id: acc_id.clone(), folder: "/Backupator/NAS".into() }
+    );
+    app.ok("POST", &format!("/api/jobs/{id}/run"), None);
+    assert_eq!(app.last_run()["status"], "success");
+    assert!(store_dir.join("Backupator/NAS").read_dir().unwrap().count() >= 3);
+    let target = t.path().join("restored");
+    app.ok("POST", &format!("/api/jobs/{id}/restore"), Some(json!({"snapshot": "latest", "target": target})));
+    assert_eq!(app.last_run()["status"], "success");
+    assert_same_tree(&src, &target);
+    app.ok("POST", &format!("/api/jobs/{id}/check"), Some(json!({"deep": true})));
+    assert_eq!(app.last_run()["status"], "success");
+
+    // removing the account erases its session (once no job uses it)
+    assert!(app.err("DELETE", &format!("/api/accounts/{acc_id}"), None).contains("used"));
+    app.ok("DELETE", &format!("/api/jobs/{id}"), None);
+    app.ok("DELETE", &format!("/api/accounts/{acc_id}"), None);
+    assert!(!config.exists());
+}

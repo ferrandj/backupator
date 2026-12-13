@@ -11,6 +11,7 @@
 use crate::backend::gdrive::{self, GDrive};
 use crate::backend::local::{LocalBackend, write_atomic};
 use crate::backend::pcloud::{Credentials, PCloud, TokenKind};
+use crate::backend::rclone::{self, Rcd, Rclone};
 use crate::backend::{Backend, Retry};
 use crate::crypto::MasterKey;
 use crate::keyfile;
@@ -29,6 +30,8 @@ pub enum Provider {
     #[default]
     Pcloud,
     Gdrive,
+    /// Proton Drive, through rclone (beta).
+    Proton,
 }
 
 impl Provider {
@@ -36,6 +39,7 @@ impl Provider {
         match self {
             Provider::Pcloud => "pCloud",
             Provider::Gdrive => "Google Drive",
+            Provider::Proton => "Proton Drive",
         }
     }
 }
@@ -92,6 +96,7 @@ pub struct KeyMeta {
 pub enum Destination {
     Pcloud { account_id: String, folder: String },
     Gdrive { account_id: String, folder: String },
+    Proton { account_id: String, folder: String },
     Local { path: String },
 }
 
@@ -101,6 +106,7 @@ impl Destination {
         match self {
             Destination::Pcloud { account_id, folder } => Some((Provider::Pcloud, account_id, folder)),
             Destination::Gdrive { account_id, folder } => Some((Provider::Gdrive, account_id, folder)),
+            Destination::Proton { account_id, folder } => Some((Provider::Proton, account_id, folder)),
             Destination::Local { .. } => None,
         }
     }
@@ -218,6 +224,17 @@ impl Store {
         self.dir.join("cache")
     }
 
+    /// rclone's configuration of a Proton Drive account: its session (never the password). Private (0600).
+    pub fn proton_config(&self, account_id: &str) -> Result<PathBuf> {
+        ensure!(!account_id.is_empty() && account_id.bytes().all(|b| b.is_ascii_alphanumeric()), "invalid account id");
+        Ok(self.dir.join("proton").join(format!("{account_id}.conf")))
+    }
+
+    /// The rclone process of a Proton Drive account (shared by everything using the account).
+    pub fn proton_rcd(&self, account_id: &str) -> Result<Arc<Rcd>> {
+        Ok(Rcd::shared(&self.proton_config(account_id)?, &self.cache_dir().join("rclone")))
+    }
+
     // ----- keys
 
     fn key_path(&self, id: &str) -> Result<PathBuf> {
@@ -309,6 +326,14 @@ impl Store {
                     .ok_or_else(|| anyhow!("Google Drive account not found"))?;
                 Arc::new(Retry::new(GDrive::new(a.gdrive_creds(), folder)?))
             }
+            Destination::Proton { account_id, folder } => {
+                let s = self.get();
+                ensure!(s.accounts.iter().any(|a| &a.id == account_id && a.provider == Provider::Proton), "Proton Drive account not found");
+                let config = self.proton_config(account_id)?;
+                ensure!(config.exists(), "the Proton Drive session is missing: connect the account again");
+                let fs = format!("{}:", rclone::REMOTE);
+                Arc::new(Retry::new(Rclone::new(self.proton_rcd(account_id)?, &fs, folder, "Proton Drive", &self.cache_dir().join("rclone-tmp"))?))
+            }
             Destination::Local { path } => {
                 ensure!(Path::new(path).is_absolute(), "the destination folder must be an absolute path");
                 Arc::new(Retry::new(LocalBackend::new(path)))
@@ -339,7 +364,7 @@ impl Store {
             crate::app::schedule::validate(&j.schedule)?;
         }
         match &j.destination {
-            Destination::Pcloud { .. } | Destination::Gdrive { .. } => {
+            Destination::Pcloud { .. } | Destination::Gdrive { .. } | Destination::Proton { .. } => {
                 let (provider, account_id, folder) = j.destination.account().unwrap();
                 let name = provider.label();
                 ensure!(s.accounts.iter().any(|a| a.id == account_id && a.provider == provider), "choose a {name} account");

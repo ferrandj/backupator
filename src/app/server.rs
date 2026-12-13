@@ -5,6 +5,7 @@ use super::schedule;
 use super::store::{Account, Destination, Job, Provider, Store, new_id};
 use crate::backend::gdrive;
 use crate::backend::pcloud::{self, API_EU, API_US, TokenKind};
+use crate::backend::rclone;
 use crate::crypto::MasterKey;
 use crate::keyfile;
 use crate::repo::{EntryKind, Tree};
@@ -85,6 +86,7 @@ const STYLE_CSS: &str = include_str!("../../web/style.css");
 const ICON_SVG: &str = include_str!("../../web/icon.svg");
 const PCLOUD_SVG: &str = include_str!("../../web/pcloud.svg");
 const GDRIVE_SVG: &str = include_str!("../../web/gdrive.svg");
+const PROTON_SVG: &str = include_str!("../../web/proton.svg");
 
 fn asset(ct: &'static str, body: &'static str) -> Response {
     ([(header::CONTENT_TYPE, ct), (header::CACHE_CONTROL, "no-cache")], body).into_response()
@@ -102,6 +104,7 @@ fn api_routes() -> Router<Arc<AppState>> {
         .route("/api/accounts/pcloud/tfa/send", post(pcloud_tfa_send))
         .route("/api/accounts/gdrive", post(add_gdrive))
         .route("/api/accounts/gdrive/poll", post(gdrive_poll))
+        .route("/api/accounts/proton", post(add_proton))
         .route("/api/accounts/{id}", delete(delete_account))
         .route("/api/keys", post(generate_key))
         .route("/api/keys/import", post(import_key))
@@ -130,6 +133,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/icon.svg", get(|| async { asset("image/svg+xml", ICON_SVG) }))
         .route("/pcloud.svg", get(|| async { asset("image/svg+xml", PCLOUD_SVG) }))
         .route("/gdrive.svg", get(|| async { asset("image/svg+xml", GDRIVE_SVG) }))
+        .route("/proton.svg", get(|| async { asset("image/svg+xml", PROTON_SVG) }))
         .merge(api_routes())
         .layer(middleware::from_fn_with_state(state.clone(), guard))
         .route("/healthz", get(|| async { "ok" }))
@@ -177,6 +181,7 @@ fn account_view(a: &Account) -> Value {
     match a.provider {
         Provider::Pcloud => json!({ "id": a.id, "provider": "pcloud", "name": a.name, "email": a.email, "region": region, "added": a.added }),
         Provider::Gdrive => json!({ "id": a.id, "provider": "gdrive", "name": a.name, "email": a.email, "added": a.added }),
+        Provider::Proton => json!({ "id": a.id, "provider": "proton", "name": a.name, "email": a.email, "added": a.added }),
     }
 }
 
@@ -442,14 +447,68 @@ async fn gdrive_poll(State(st): S, Json(b): Json<GdrivePoll>) -> ApiResult {
 }
 
 async fn delete_account(State(st): S, AxPath(id): AxPath<String>) -> ApiResult {
-    st.store.update(|s| {
+    let removed = st.store.update(|s| {
         if let Some(j) = s.jobs.iter().find(|j| j.destination.account().is_some_and(|(_, a, _)| a == id)) {
             bail!("this account is used by the backup \"{}\"", j.name);
         }
+        let removed = s.accounts.iter().find(|a| a.id == id).cloned();
         s.accounts.retain(|a| a.id != id);
-        Ok(())
+        Ok(removed)
     })?;
+    // a Proton Drive account: stop its rclone and erase its session
+    if let Some(a) = removed.filter(|a| a.provider == Provider::Proton) {
+        let config = st.store.proton_config(&a.id)?;
+        rclone::Rcd::stop_for(&config);
+        let _ = std::fs::remove_file(&config);
+    }
     Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct ProtonBody {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    password: String,
+    /// Two-factor code, if the account has it.
+    #[serde(default)]
+    code: String,
+    /// Accounts with two passwords.
+    #[serde(default)]
+    mailbox_password: String,
+}
+
+/// Connect Proton Drive (beta, through rclone): the password is used once to open a session, then forgotten.
+async fn add_proton(State(st): S, Json(b): Json<ProtonBody>) -> ApiResult {
+    let st2 = st.clone();
+    let v = blocking(move || {
+        let id = new_id();
+        let config = st2.store.proton_config(&id)?;
+        let usage = rclone::connect_proton(&config, &st2.store.cache_dir().join("rclone"), &b.username, &b.password, &b.code, &b.mailbox_password)?;
+        let email = b.username.trim().to_string();
+        let a = Account {
+            id,
+            name: if b.name.trim().is_empty() { email.clone() } else { b.name.trim().to_string() },
+            provider: Provider::Proton,
+            api: "rclone".into(),
+            token: String::new(),
+            token_kind: Default::default(),
+            email,
+            added: chrono::Local::now().to_rfc3339(),
+            client_id: String::new(),
+            client_secret: String::new(),
+        };
+        let view = account_view(&a);
+        st2.store.update(|s| {
+            s.accounts.push(a);
+            Ok(())
+        })?;
+        Ok(json!({ "account": view, "used": usage.used, "quota": usage.total }))
+    })
+    .await?;
+    Ok(Json(v))
 }
 
 // ------------------------------------------------------------------------------------------------ keys
@@ -565,6 +624,10 @@ impl JobBody {
             Destination::Gdrive { account_id, folder } => {
                 let f = folder.trim().trim_end_matches('/').to_string();
                 Destination::Gdrive { account_id, folder: if f.starts_with('/') { f } else { format!("/{f}") } }
+            }
+            Destination::Proton { account_id, folder } => {
+                let f = folder.trim().trim_end_matches('/').to_string();
+                Destination::Proton { account_id, folder: if f.starts_with('/') { f } else { format!("/{f}") } }
             }
             d => d,
         };

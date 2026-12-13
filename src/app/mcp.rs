@@ -171,7 +171,7 @@ fn wrap(v: Value) -> Value {
     if v.is_object() { v } else { json!({"result": v}) }
 }
 
-const INSTRUCTIONS: &str = "Backupator makes post-quantum encrypted, incremental backups of NAS folders to pCloud or Google Drive and restores them. \
+const INSTRUCTIONS: &str = "Backupator makes post-quantum encrypted, incremental backups of NAS folders to pCloud, Google Drive or Proton Drive (beta) and restores them. \
 Start with get_overview (backups, keys, storage accounts) and get_status (what is running). A backup job saves one folder of the \
 container (usually under /sources) to a folder of a storage account, encrypted with one key. Backups, restores and checks run one at a time in a \
 queue: run_backup / restore / check_backup only queue a task; follow it with get_status or wait_until_idle, then read the result \
@@ -192,11 +192,11 @@ fn obj(props: Value, required: &[&str]) -> Value {
 fn destination_schema() -> Value {
     json!({
         "type": "object",
-        "description": "Where the backup goes: {\"type\":\"pcloud\",\"account_id\":\"…\",\"folder\":\"/Backupator/Photos\"}, {\"type\":\"gdrive\",\"account_id\":\"…\",\"folder\":\"/Backupator/Photos\"} or {\"type\":\"local\",\"path\":\"/backups/photos\"} (a folder mounted in the container, e.g. a USB disk). The type must match the provider of the account.",
+        "description": "Where the backup goes: {\"type\":\"pcloud\",\"account_id\":\"…\",\"folder\":\"/Backupator/Photos\"}, {\"type\":\"gdrive\",\"account_id\":\"…\",\"folder\":\"/Backupator/Photos\"}, {\"type\":\"proton\",\"account_id\":\"…\",\"folder\":\"/Backupator/Photos\"} or {\"type\":\"local\",\"path\":\"/backups/photos\"} (a folder mounted in the container, e.g. a USB disk). The type must match the provider of the account.",
         "properties": {
-            "type": {"type": "string", "enum": ["pcloud", "gdrive", "local"]},
-            "account_id": s("account id (see get_overview), for types pcloud and gdrive"),
-            "folder": s("folder in the storage, e.g. /Backupator/Photos, for types pcloud and gdrive"),
+            "type": {"type": "string", "enum": ["pcloud", "gdrive", "proton", "local"]},
+            "account_id": s("account id (see get_overview), for types pcloud, gdrive and proton"),
+            "folder": s("folder in the storage, e.g. /Backupator/Photos, for types pcloud, gdrive and proton"),
             "path": s("absolute folder in the container, for type local"),
         },
         "required": ["type"],
@@ -235,7 +235,7 @@ pub fn tools() -> Vec<Value> {
         tool(
             "get_overview",
             "Overview",
-            "Every backup job (with its schedule, next run and last result), the encryption keys, the storage accounts (pCloud, Google Drive) and the MCP tokens.",
+            "Every backup job (with its schedule, next run and last result), the encryption keys, the storage accounts (pCloud, Google Drive, Proton Drive) and the MCP tokens.",
             none.clone(),
             true,
             false,
@@ -465,9 +465,26 @@ pub fn tools() -> Vec<Value> {
             false,
         ),
         tool(
+            "add_proton_account",
+            "Connect Proton Drive (beta)",
+            "Connect a Proton Drive account. BETA: Proton has no public API yet, Backupator goes through rclone's unofficial Proton client; tell the user. The password (and 2FA code, mailbox password) is used once to open a session and is not kept. If the account has two-factor authentication, ask the user for the current 6-digit code first and pass it as code. Proton may refuse logins for an hour after too many attempts: do not retry in a loop.",
+            obj(
+                json!({
+                    "username": s("e-mail of the Proton account"),
+                    "password": s("password of the Proton account"),
+                    "code": s("current two-factor code, if the account has two-factor authentication"),
+                    "mailbox_password": s("mailbox password, only for accounts with two passwords"),
+                    "name": s("name shown in the app"),
+                }),
+                &["username", "password"],
+            ),
+            false,
+            false,
+        ),
+        tool(
             "remove_account",
             "Remove a storage account",
-            "Forget a pCloud or Google Drive account (refused while a backup job uses it). Nothing is deleted in the storage.",
+            "Forget a pCloud, Google Drive or Proton Drive account (refused while a backup job uses it). Nothing is deleted in the storage.",
             obj(json!({"account_id": s("id of the account")}), &["account_id"]),
             false,
             true,
@@ -599,6 +616,11 @@ async fn call_tool(m: &Mcp, name: &str, a: &Value) -> Result<Value, String> {
         "send_pcloud_code" => api(m, M::POST, "/api/accounts/pcloud/tfa/send", Some(a.clone())).await,
         "add_gdrive_account" => api(m, M::POST, "/api/accounts/gdrive", Some(json!({"client_id": arg_str(a, "client_id")?, "client_secret": arg_str(a, "client_secret")?, "name": a.get("name").and_then(Value::as_str).unwrap_or("")}))).await,
         "check_gdrive_login" => api(m, M::POST, "/api/accounts/gdrive/poll", Some(a.clone())).await,
+        "add_proton_account" => {
+            let opt = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+            let body = json!({"username": arg_str(a, "username")?, "password": arg_str(a, "password")?, "code": opt("code"), "mailbox_password": opt("mailbox_password"), "name": opt("name")});
+            api(m, M::POST, "/api/accounts/proton", Some(body)).await
+        }
         // former name of remove_account
         "remove_account" | "remove_pcloud_account" => api(m, M::DELETE, &format!("/api/accounts/{}", enc(arg_str(a, "account_id")?)), None).await,
         "revoke_mcp_token" => api(m, M::DELETE, &format!("/api/mcp/tokens/{}", enc(arg_str(a, "token_id")?)), None).await,

@@ -196,6 +196,39 @@ test.describe('Backupator UI', () => {
     }
   });
 
+  test('Proton Drive (beta): warning, 2FA code, error then success; the password never stays in the form', async ({ page }) => {
+    app = await startApp();
+    const sent = [];
+    // no Proton account in tests: answer in place of the server (its logic is covered by the Rust tests)
+    await page.route('**/api/accounts/proton', (route) => {
+      const body = route.request().postDataJSON();
+      sent.push(body);
+      if (sent.length === 1) return route.fulfill({ status: 400, contentType: 'application/json', body: JSON.stringify({ error: 'Proton asks for the two-factor code (or it was wrong or expired): enter the current code' }) });
+      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ account: { id: 'p1', provider: 'proton', name: 'me@proton.me', email: 'me@proton.me', added: new Date().toISOString() }, used: 1e9, quota: 5e9 }) });
+    });
+    await page.goto(app.base);
+    await page.getByRole('button', { name: 'Providers' }).click();
+    const tile = page.locator('.provider[data-provider="proton"]');
+    await expect(tile).toContainText('bêta');
+    await tile.click();
+    const dialog = page.locator('#dialog');
+    await expect(dialog.getByRole('heading', { name: 'Connecter Proton Drive (bêta)' })).toBeVisible();
+    await expect(dialog.locator('.alert')).toContainText('client Proton non officiel');
+    await dialog.getByPlaceholder('adresse du compte Proton').fill('me@proton.me');
+    await dialog.locator('input[type=password]').first().fill('s3cret-pass');
+    await dialog.getByRole('button', { name: 'Se connecter' }).click();
+    await expect(page.locator('#toast')).toContainText('two-factor code');
+    expect(sent[0]).toMatchObject({ username: 'me@proton.me', password: 's3cret-pass', code: '' });
+    await dialog.getByPlaceholder('123456 (si activée)').fill('654321');
+    await dialog.getByRole('button', { name: 'Se connecter' }).click();
+    await expect(dialog).toBeHidden();
+    expect(sent[1]).toMatchObject({ code: '654321' });
+    await expect(page.locator('#toast')).toContainText('Connecté : me@proton.me');
+    // reopening the form: nothing typed before is still there
+    await page.locator('.provider[data-provider="proton"]').click();
+    await expect(dialog.locator('input[type=password]').first()).toHaveValue('');
+  });
+
   test('MCP tab: create a token, use it, revoke it', async ({ page }) => {
     app = await startApp();
     await page.goto(app.base);

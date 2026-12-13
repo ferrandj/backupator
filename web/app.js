@@ -50,6 +50,7 @@ function toast(msg) {
 }
 
 const REGION = { eu: 'Europe', us: 'États-Unis' };
+const PROVIDER_NAME = { pcloud: 'pCloud', gdrive: 'Google Drive', proton: 'Proton Drive' };
 const fmtBytes = (n) => {
   if (!n) return '0 o';
   const u = ['o', 'Ko', 'Mo', 'Go', 'To'];
@@ -171,9 +172,9 @@ function renderActivity() {
 // ------------------------------------------------------------------------------------------------ jobs
 
 function destText(d) {
-  if (d.type === 'pcloud' || d.type === 'gdrive') {
+  if (PROVIDER_NAME[d.type]) {
     const a = S.settings.accounts.find((x) => x.id === d.account_id);
-    return `${d.type === 'gdrive' ? 'Google Drive' : 'pCloud'} ${a ? `(${a.email || a.name})` : '(compte supprimé)'} ${d.folder}`;
+    return `${PROVIDER_NAME[d.type]} ${a ? `(${a.email || a.name})` : '(compte supprimé)'} ${d.folder}`;
   }
   return `Dossier ${d.path}`;
 }
@@ -257,7 +258,7 @@ function jobForm(job) {
   const f = {
     name: h('input', { type: 'text', value: j.name, placeholder: 'Photos', required: true }),
     source: h('input', { type: 'text', value: j.source }),
-    dtype: h('select', {}, h('option', { value: 'pcloud' }, 'pCloud'), h('option', { value: 'gdrive' }, 'Google Drive'), h('option', { value: 'local' }, 'Dossier (disque USB, autre partage…)')),
+    dtype: h('select', {}, h('option', { value: 'pcloud' }, 'pCloud'), h('option', { value: 'gdrive' }, 'Google Drive'), h('option', { value: 'proton' }, 'Proton Drive (bêta)'), h('option', { value: 'local' }, 'Dossier (disque USB, autre partage…)')),
     account: h('select', {}),
     folder: h('input', { type: 'text', value: j.destination.folder || '/Backupator/' }),
     lpath: h('input', { type: 'text', value: j.destination.path || '/backups/' }),
@@ -273,7 +274,7 @@ function jobForm(job) {
   };
   f.dtype.value = j.destination.type;
   const accountsOf = (type) => s.accounts.filter((a) => (a.provider || 'pcloud') === type);
-  const providerName = (type) => (type === 'gdrive' ? 'Google Drive' : 'pCloud');
+  const providerName = (type) => PROVIDER_NAME[type] || type;
   const accountLabel = h('label', {});
   const folderLabel = h('label', {});
   const noAccount = h('div', { class: 'help' });
@@ -524,6 +525,7 @@ function renderKeys() {
 const PROVIDERS = [
   { id: 'pcloud', name: 'pCloud', logo: '/pcloud.svg', text: 'Stockage en ligne suisse, serveurs en Europe ou aux États-Unis.', connect: connectPcloud },
   { id: 'gdrive', name: 'Google Drive', logo: '/gdrive.svg', text: 'Le stockage de votre compte Google (15 Go offerts, ou Google One).', connect: connectGdrive },
+  { id: 'proton', name: 'Proton Drive', beta: true, logo: '/proton.svg', text: 'Stockage chiffré suisse de Proton. Bêta : via rclone, client non officiel.', connect: connectProton },
 ];
 
 function renderAccounts() {
@@ -540,7 +542,7 @@ function renderAccounts() {
     h('h2', {}, 'Ajouter un provider'),
     h('div', { class: 'providers' }, PROVIDERS.map((p) => h('button', { type: 'button', class: 'provider', 'data-provider': p.id, onclick: () => p.connect() },
       h('img', { src: p.logo, alt: '', class: 'provider-logo' }),
-      h('strong', {}, p.name),
+      h('strong', {}, p.name, p.beta ? h('span', { class: 'badge warning beta' }, 'bêta') : null),
       h('span', { class: 'small muted' }, p.text)))),
   );
 }
@@ -663,6 +665,44 @@ function connectGdrive() {
     };
     setTimeout(poll, Math.max(1, login.interval || 5) * 1000);
   }
+}
+
+function connectProton() {
+  const f = {
+    name: h('input', { type: 'text', placeholder: 'facultatif' }),
+    user: h('input', { type: 'text', autocomplete: 'username', placeholder: 'adresse du compte Proton' }),
+    pass: h('input', { type: 'password', autocomplete: 'current-password' }),
+    code: h('input', { type: 'text', inputmode: 'numeric', autocomplete: 'one-time-code', placeholder: '123456 (si activée)', class: 'code-input' }),
+    mailbox: h('input', { type: 'password', autocomplete: 'off', placeholder: 'seulement pour les comptes à deux mots de passe' }),
+  };
+  const clear = () => { f.pass.value = ''; f.mailbox.value = ''; f.code.value = ''; };
+  openDialog('Connecter Proton Drive (bêta)', h('div', {},
+    h('div', { class: 'alert warning' },
+      h('strong', {}, 'Bêta. '),
+      'Proton ne propose pas encore d’accès officiel pour les applications tierces : Backupator passe par rclone et son client Proton non officiel. ',
+      'Vos données restent chiffrées par Backupator avant l’envoi, et chaque fichier envoyé est relu et comparé ; mais un changement chez Proton peut interrompre les sauvegardes du jour au lendemain. ',
+      'Gardez une deuxième destination (pCloud, Google Drive, disque) pour ce qui compte.'),
+    h('div', { class: 'row provider-head' }, h('img', { src: '/proton.svg', alt: '', class: 'provider-logo' }),
+      h('div', { class: 'help' }, 'Le mot de passe sert une seule fois à ouvrir une session, puis il est effacé : seule la session Proton est conservée, dans /data/proton (fichier lisible par le seul conteneur). Double authentification : saisissez le code du moment. Après plusieurs essais ratés, Proton peut bloquer les connexions pendant une heure.')),
+    h('div', { class: 'grid2' }, h('div', {}, h('label', {}, 'E-mail'), f.user), h('div', {}, h('label', {}, 'Mot de passe'), f.pass)),
+    h('div', { class: 'grid2' }, h('div', {}, h('label', {}, 'Code de double authentification'), f.code), h('div', {}, h('label', {}, 'Nom'), f.name)),
+    h('details', {}, h('summary', {}, 'Compte à deux mots de passe'), h('label', {}, 'Mot de passe de la boîte mail'), f.mailbox)), [
+    h('button', { type: 'button', onclick: () => { clear(); closeDialog(); } }, 'Annuler'),
+    h('button', { type: 'button', class: 'primary', onclick: (e) => withBusy(e.target, async () => {
+      const body = { name: f.name.value, username: f.user.value, password: f.pass.value, code: f.code.value, mailbox_password: f.mailbox.value };
+      try {
+        const r = await api('POST', '/api/accounts/proton', body);
+        clear();
+        closeDialog();
+        toast(`Connecté : ${r.account.email}${r.quota ? ` (${fmtBytes(r.used)} utilisés sur ${fmtBytes(r.quota)})` : ''}`);
+        refreshSettings();
+      } finally {
+        // a 2FA code is valid once: ask for a fresh one after a failure
+        f.code.value = '';
+      }
+    }) }, 'Se connecter'),
+  ]);
+  f.user.focus();
 }
 
 // ------------------------------------------------------------------------------------------------ history

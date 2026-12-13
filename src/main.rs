@@ -6,6 +6,7 @@ use backupator::app::{runner::Runner, schedule, server, store::Store};
 use backupator::backend::gdrive::{self, GDrive};
 use backupator::backend::local::LocalBackend;
 use backupator::backend::pcloud::{self, Credentials, PCloud, TokenKind};
+use backupator::backend::rclone::{self, Rcd, Rclone};
 use backupator::backend::{Backend, Retry};
 use backupator::backup::{BackupOptions, backup};
 use backupator::check::check;
@@ -20,7 +21,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Parser)]
-#[command(name = "backupator", version, about = "Encrypted (post-quantum), incremental backups to pCloud or Google Drive")]
+#[command(name = "backupator", version, about = "Encrypted (post-quantum), incremental backups to pCloud, Google Drive or Proton Drive")]
 struct Cli {
     #[command(subcommand)]
     cmd: Option<Cmd>,
@@ -88,12 +89,16 @@ struct Target {
     key: PathBuf,
     /// pCloud folder of the backup, e.g. /Backupator/Photos. Credentials: PCLOUD_TOKEN (+ PCLOUD_REGION eu|us),
     /// or PCLOUD_USERNAME and PCLOUD_PASSWORD (+ optional PCLOUD_REGION).
-    #[arg(long, conflicts_with_all = ["local", "gdrive"])]
+    #[arg(long, conflicts_with_all = ["local", "gdrive", "proton"])]
     pcloud: Option<String>,
     /// Google Drive folder of the backup, e.g. /Backupator/Photos. Needs GDRIVE_CLIENT_ID and GDRIVE_CLIENT_SECRET
     /// (your Google OAuth client); a code to enter on google.com/device is shown, unless GDRIVE_REFRESH_TOKEN is set.
-    #[arg(long, conflicts_with = "local")]
+    #[arg(long, conflicts_with_all = ["local", "proton"])]
     gdrive: Option<String>,
+    /// Proton Drive folder of the backup (beta, needs rclone). Credentials: PROTON_USERNAME and PROTON_PASSWORD
+    /// (+ PROTON_2FA, the current code, and PROTON_MAILBOX_PASSWORD for accounts with two passwords).
+    #[arg(long, conflicts_with = "local")]
+    proton: Option<String>,
     /// Local folder of the backup instead of pCloud.
     #[arg(long)]
     local: Option<PathBuf>,
@@ -117,10 +122,13 @@ impl Target {
         if let Some(dir) = &self.local {
             return Ok(Arc::new(LocalBackend::new(dir)));
         }
+        if let Some(folder) = &self.proton {
+            return Ok(Arc::new(Retry::new(ProtonCli::open(folder)?)));
+        }
         if let Some(folder) = &self.gdrive {
             return Ok(Arc::new(Retry::new(GDrive::new(gdrive_login()?, folder)?)));
         }
-        let folder = self.pcloud.as_ref().ok_or_else(|| anyhow!("give --pcloud <folder>, --gdrive <folder> or --local <folder>"))?;
+        let folder = self.pcloud.as_ref().ok_or_else(|| anyhow!("give --pcloud <folder>, --gdrive <folder>, --proton <folder> or --local <folder>"))?;
         let api = match env("PCLOUD_REGION").as_deref().map(str::to_lowercase).as_deref() {
             Some("eu") => Some(pcloud::API_EU.to_string()),
             Some("us") => Some(pcloud::API_US.to_string()),
@@ -140,6 +148,66 @@ impl Target {
     fn repo(&self, create: bool) -> Result<Repo> {
         let (b, k) = (self.backend()?, self.key()?);
         if create { Repo::open_or_init(b, k, None) } else { Repo::open(b, k, None) }
+    }
+}
+
+/// Proton Drive for one command: a session in a private temporary folder, erased at the end.
+struct ProtonCli {
+    backend: Option<Rclone>,
+    dir: PathBuf,
+}
+
+impl ProtonCli {
+    fn open(folder: &str) -> Result<Self> {
+        let user = env("PROTON_USERNAME").ok_or_else(|| anyhow!("set PROTON_USERNAME and PROTON_PASSWORD"))?;
+        let pass = env("PROTON_PASSWORD").ok_or_else(|| anyhow!("set PROTON_PASSWORD"))?;
+        let code = env("PROTON_2FA").unwrap_or_default();
+        let mailbox = env("PROTON_MAILBOX_PASSWORD").unwrap_or_default();
+        let mut rnd = [0u8; 8];
+        getrandom::fill(&mut rnd).map_err(|e| anyhow!("{e}"))?;
+        let dir = std::env::temp_dir().join(format!("backupator-proton-{}", hex::encode(rnd)));
+        std::fs::create_dir_all(&dir)?;
+        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+        let mut me = ProtonCli { backend: None, dir };
+        let config = me.dir.join("proton.conf");
+        let cache = me.dir.join("cache");
+        eprintln!("Connecting to Proton Drive (beta, through rclone)…");
+        rclone::connect_proton(&config, &cache, &user, &pass, &code, &mailbox)?;
+        let rcd = Rcd::shared(&config, &cache);
+        me.backend = Some(Rclone::new(rcd, &format!("{}:", rclone::REMOTE), folder, "Proton Drive", &me.dir.join("tmp"))?);
+        Ok(me)
+    }
+    fn b(&self) -> &Rclone {
+        self.backend.as_ref().expect("connected")
+    }
+}
+
+impl Drop for ProtonCli {
+    fn drop(&mut self) {
+        drop(self.backend.take());
+        Rcd::stop_for(&self.dir.join("proton.conf"));
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Backend for ProtonCli {
+    fn put(&self, path: &str, data: &[u8]) -> Result<()> {
+        self.b().put(path, data)
+    }
+    fn get(&self, path: &str) -> Result<Vec<u8>> {
+        self.b().get(path)
+    }
+    fn list(&self, dir: &str) -> Result<Vec<String>> {
+        self.b().list(dir)
+    }
+    fn stat(&self, path: &str) -> Result<Option<u64>> {
+        self.b().stat(path)
+    }
+    fn delete(&self, path: &str) -> Result<()> {
+        self.b().delete(path)
+    }
+    fn describe(&self) -> String {
+        self.b().describe()
     }
 }
 

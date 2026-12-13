@@ -43,6 +43,14 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: rclone (Proton Drive tests), taken from the image the Dockerfile ships
+        run: |
+          img=$(sed -n 's/^FROM \(rclone\/rclone[^ ]*\) AS rclone$/\1/p' Dockerfile)
+          test -n "$img"
+          id=$(docker create "$img")
+          sudo docker cp "$id:/usr/local/bin/rclone" /usr/local/bin/rclone
+          docker rm "$id"
+          rclone version
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked

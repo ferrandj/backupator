@@ -2,7 +2,7 @@
 
 Guide for coding agents (and humans) working on Backupator. Read it before changing anything.
 
-Backupator makes post-quantum encrypted, incremental, deduplicated backups of NAS folders to pCloud or Google Drive, and restores them
+Backupator makes post-quantum encrypted, incremental, deduplicated backups of NAS folders to pCloud, Google Drive or Proton Drive (beta), and restores them
 anywhere with only the key file. **Backup ↔ restore reliability is priority number one**: a change that could make a
 restore fail, or silently restore a wrong byte, is never acceptable, whatever else it improves.
 
@@ -30,11 +30,11 @@ Change the Dockerfile, the entrypoint or anything about `/data` → run the cont
 | `src/backup.rs` | Scan, keyed FastCDC chunking, dedup, packs, upload pool, pending-packs journal (resume) |
 | `src/restore.rs` | Resumable restore: `.name.bkp-part` files, journal in `<target>/.backupator-restore/`, pack cache, compare phase |
 | `src/check.rs` | Quick and deep verification of a destination |
-| `src/backend/` | `Backend` trait, `Retry`, `local.rs` (atomic writes), `pcloud.rs` (pCloud HTTP API), `gdrive.rs` (Google Drive API v3) |
+| `src/backend/` | `Backend` trait, `Retry`, `local.rs` (atomic writes), `pcloud.rs` (pCloud HTTP API), `gdrive.rs` (Google Drive API v3), `rclone.rs` (Proton Drive through `rclone rcd`) |
 | `src/app/` | Web app: `store.rs` (settings, keys in `/data`), `runner.rs` (one task at a time, history), `schedule.rs` (cron, catch-up), `server.rs` (axum routes, auth, CSRF header, CSP), `mcp.rs` (MCP server on `/mcp`: tokens, JSON-RPC, tools) |
 | `src/main.rs` | CLI: `serve`, `keygen`, `snapshots`, `restore`, `backup`, `check` |
 | `web/` | Static UI (vanilla JS, French), embedded in the binary with `include_str!` |
-| `tests/` | `backup_restore.rs` (reliability), `api.rs`, `mcp.rs` (everything through MCP only), `pcloud.rs` (fake pCloud server in `common/`), `gdrive.rs` (fake Google Drive in `common/`, and the CLI), `format_fixture.rs` |
+| `tests/` | `backup_restore.rs` (reliability), `api.rs`, `mcp.rs` (everything through MCP only), `pcloud.rs` (fake pCloud server in `common/`), `gdrive.rs` (fake Google Drive in `common/`, and the CLI), `rclone.rs` (real rclone, local storage), `rclone_faults.rs` (fake rclone: damage, failures, hangs), `format_fixture.rs` |
 | `tests/fixtures/repo-v1/` | A frozen v1 repository + its key: **every version must restore it byte for byte** |
 | `e2e/` | Playwright tests of the UI against the real binary |
 | `scripts/container-smoke.sh` | Smoke test of the built image (backup, restore, kill + resume, recreate, permissions) |
@@ -81,6 +81,19 @@ Change the Dockerfile, the entrypoint or anything about `/data` → run the cont
   and after a verified upload (size + `sha256Checksum`) the same-name copies with other contents are deleted (a damaged
   copy left behind made restores fail: see `damaged_and_duplicated_uploads`). The fake (`fake_gdrive`) pages listings
   by 7 to exercise `nextPageToken`.
+- Proton Drive (`src/backend/rclone.rs`, beta) runs `rclone rcd` (from the `rclone/rclone` image pinned in the
+  Dockerfile; CI copies the same binary). Facts that shaped it, from rclone's `backend/protondrive` source:
+  - the session (`client_uid`, tokens, `client_salted_key_pass`) is kept in package-level variables and written back
+    to the config file on refresh: **one process per account**, shared (`Rcd::shared`); never two processes or two
+    accounts on one file;
+  - with a cached session the password is not used: `connect` erases `password`, `2fa` and `mailbox_password`, clears
+    rclone's cache and must succeed again without them, or the account is refused;
+  - an interrupted upload leaves a draft that blocks the next one unless `replace_existing_draft = true`;
+  - after too many logins Proton answers 429 with a one-hour Retry-After and rclone waits silently: every call has a
+    time limit, past it the process is killed and restarted at the next call;
+  - do not use `PR_SET_PDEATHSIG` on rclone: it fires when the *thread* that spawned it exits (pool threads do).
+  Uploads go through a temporary local file (`operations/copyfile` with `NoCheckDest`) and are read back and compared.
+  rc errors carry an `input` field that echoes the call's parameters: only ever read `error`.
 
 ## Web UI
 

@@ -5,6 +5,7 @@
 pub mod gdrive;
 pub mod local;
 pub mod pcloud;
+pub mod rclone;
 
 use anyhow::Result;
 use std::sync::Arc;

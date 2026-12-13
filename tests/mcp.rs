@@ -211,3 +211,16 @@ fn complete_management_through_mcp_only() {
     app.ok(&tok, "revoke_mcp_token", json!({"token_id": tid}));
     assert_eq!(app.post(&[("Authorization", &format!("Bearer {tok}"))], r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#).0, 401);
 }
+
+#[test]
+fn proton_drive_tool_checks_its_arguments() {
+    let t = tempfile::tempdir().unwrap();
+    let app = start(&t.path().join("data"), None);
+    let (_, tok) = app.store.add_mcp_token("Claude").unwrap();
+    let list = app.rpc(&tok, "tools/list", json!({})).to_string();
+    assert!(list.contains("add_proton_account") && list.contains("BETA"));
+    let r = app.rpc(&tok, "tools/call", json!({"name": "add_proton_account", "arguments": {"username": "me@proton.me"}})).to_string();
+    assert!(r.contains("password"), "{r}");
+    let r = app.rpc(&tok, "tools/call", json!({"name": "add_proton_account", "arguments": {"username": " ", "password": "x"}})).to_string();
+    assert!(r.contains("username") && r.contains("isError"), "{r}");
+}
