@@ -2,13 +2,14 @@
 
 use super::runner::{Runner, TaskKind};
 use super::schedule;
-use super::store::{Account, Destination, Job, Provider, Settings, Store, new_id};
+use super::store::{Account, Destination, Job, Provider, PushDevice, Settings, Store, new_id};
 use crate::backend::gdrive;
 use crate::backend::pcloud::{self, API_EU, API_US, TokenKind};
 use crate::backend::rclone;
 use crate::crypto::MasterKey;
 use crate::keyfile;
 use crate::repo::{EntryKind, Tree};
+use crate::webpush;
 use anyhow::{anyhow, bail, ensure};
 use axum::{
     Json, Router,
@@ -87,9 +88,19 @@ const ICON_SVG: &str = include_str!("../../web/icon.svg");
 const PCLOUD_SVG: &str = include_str!("../../web/pcloud.svg");
 const GDRIVE_SVG: &str = include_str!("../../web/gdrive.svg");
 const PROTON_SVG: &str = include_str!("../../web/proton.svg");
+const SW_JS: &str = include_str!("../../web/sw.js");
+const MANIFEST: &str = include_str!("../../web/manifest.webmanifest");
+const ICON_192: &[u8] = include_bytes!("../../web/icon-192.png");
+const ICON_512: &[u8] = include_bytes!("../../web/icon-512.png");
+const ICON_MASKABLE: &[u8] = include_bytes!("../../web/icon-maskable-512.png");
+const BADGE: &[u8] = include_bytes!("../../web/badge.png");
 
 fn asset(ct: &'static str, body: &'static str) -> Response {
     ([(header::CONTENT_TYPE, ct), (header::CACHE_CONTROL, "no-cache")], body).into_response()
+}
+
+fn png(body: &'static [u8]) -> Response {
+    ([(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "max-age=86400")], body).into_response()
 }
 
 /// The JSON API used by the web interface (and, internally, by the MCP tools).
@@ -123,6 +134,9 @@ fn api_routes() -> Router<Arc<AppState>> {
         .route("/api/tasks/{id}/cancel", post(cancel))
         .route("/api/mcp/tokens", post(create_mcp_token))
         .route("/api/mcp/tokens/{id}", delete(delete_mcp_token))
+        .route("/api/push/devices", post(add_push_device))
+        .route("/api/push/devices/{id}", put(update_push_device).delete(delete_push_device))
+        .route("/api/push/test", post(test_push))
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -136,6 +150,13 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/pcloud.svg", get(|| async { asset("image/svg+xml", PCLOUD_SVG) }))
         .route("/gdrive.svg", get(|| async { asset("image/svg+xml", GDRIVE_SVG) }))
         .route("/proton.svg", get(|| async { asset("image/svg+xml", PROTON_SVG) }))
+        // installable web app (Android): manifest, icons, and the service worker that shows notifications
+        .route("/sw.js", get(|| async { asset("text/javascript; charset=utf-8", SW_JS) }))
+        .route("/manifest.webmanifest", get(|| async { asset("application/manifest+json", MANIFEST) }))
+        .route("/icon-192.png", get(|| async { png(ICON_192) }))
+        .route("/icon-512.png", get(|| async { png(ICON_512) }))
+        .route("/icon-maskable-512.png", get(|| async { png(ICON_MASKABLE) }))
+        .route("/badge.png", get(|| async { png(BADGE) }))
         .merge(api_routes())
         .layer(middleware::from_fn_with_state(state.clone(), guard))
         .route("/healthz", get(|| async { "ok" }))
@@ -228,7 +249,31 @@ async fn settings(State(st): S) -> ApiResult {
         "keys": s.keys,
         "jobs": jobs,
         "mcp_tokens": s.mcp_tokens.iter().map(|t| json!({"id": t.id, "name": t.name, "created": t.created})).collect::<Vec<_>>(),
+        "push": {
+            "key": st.runner.notifier().public_key().ok(),
+            "devices": s.push_devices.iter().map(push_device_view).collect::<Vec<_>>(),
+        },
     })))
+}
+
+/// A device as the page sees it: never its endpoint or keys.
+fn push_device_view(d: &PushDevice) -> Value {
+    let host = webpush::audience(&d.endpoint).unwrap_or_default();
+    let service = if host.ends_with("googleapis.com") {
+        "Google (Android, Chrome)"
+    } else if host.contains("mozilla.com") {
+        "Mozilla (Firefox)"
+    } else if host.ends_with("apple.com") {
+        "Apple (Safari)"
+    } else if host.ends_with("windows.com") {
+        "Microsoft (Edge)"
+    } else {
+        "autre"
+    };
+    json!({
+        "id": d.id, "name": d.name, "created": d.created, "service": service,
+        "on_success": d.on_success, "on_failure": d.on_failure, "last_ok": d.last_ok, "last_error": d.last_error,
+    })
 }
 
 async fn history(State(st): S) -> ApiResult {
@@ -913,4 +958,73 @@ async fn cancel(State(st): S, AxPath(id): AxPath<u64>) -> ApiResult {
 /// Used by tests: decode a JSON error body.
 pub fn error_message(body: &Value) -> Option<&str> {
     body.get("error").and_then(Value::as_str)
+}
+
+// ------------------------------------------------------------------------------------------------ notifications
+
+#[derive(Deserialize)]
+struct PushKeys {
+    p256dh: String,
+    auth: String,
+}
+
+#[derive(Deserialize)]
+struct PushSubscribeBody {
+    endpoint: String,
+    keys: PushKeys,
+    #[serde(default)]
+    name: String,
+}
+
+/// A phone or browser subscribes (or refreshes its subscription).
+async fn add_push_device(State(st): S, Json(b): Json<PushSubscribeBody>) -> ApiResult {
+    let d = st.runner.notifier().subscribe(&b.endpoint, &b.keys.p256dh, &b.keys.auth, &b.name)?;
+    Ok(Json(json!({ "device": push_device_view(&d) })))
+}
+
+#[derive(Deserialize)]
+struct PushDeviceBody {
+    name: Option<String>,
+    on_success: Option<bool>,
+    on_failure: Option<bool>,
+}
+
+async fn update_push_device(State(st): S, AxPath(id): AxPath<String>, Json(b): Json<PushDeviceBody>) -> ApiResult {
+    let d = st.store.update(|s| {
+        let d = s.push_devices.iter_mut().find(|d| d.id == id).ok_or_else(|| anyhow!("device not found"))?;
+        if let Some(n) = &b.name {
+            let n: String = n.trim().chars().filter(|c| !c.is_control()).take(60).collect();
+            ensure!(!n.is_empty(), "give the device a name");
+            d.name = n;
+        }
+        if let Some(v) = b.on_success {
+            d.on_success = v;
+        }
+        if let Some(v) = b.on_failure {
+            d.on_failure = v;
+        }
+        Ok(d.clone())
+    })?;
+    Ok(Json(json!({ "device": push_device_view(&d) })))
+}
+
+async fn delete_push_device(State(st): S, AxPath(id): AxPath<String>) -> ApiResult {
+    st.store.update(|s| {
+        s.push_devices.retain(|d| d.id != id);
+        Ok(())
+    })?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct PushTestBody {
+    device_id: Option<String>,
+}
+
+/// Sends a test notification now and says, device by device, whether the push service took it.
+async fn test_push(State(st): S, Json(b): Json<PushTestBody>) -> ApiResult {
+    let notifier = st.runner.notifier();
+    let results = blocking(move || notifier.send_test(b.device_id.as_deref())).await?;
+    let out: Vec<Value> = results.into_iter().map(|(d, r)| json!({ "id": d.id, "name": d.name, "ok": r.is_ok(), "error": r.err() })).collect();
+    Ok(Json(json!({ "results": out })))
 }

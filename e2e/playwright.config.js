@@ -8,5 +8,6 @@ module.exports = defineConfig({
   fullyParallel: true,
   retries: process.env.CI ? 1 : 0,
   reporter: process.env.CI ? [['list'], ['html', { open: 'never' }]] : 'list',
-  use: { trace: 'off', viewport: { width: 1200, height: 900 } },
+  // the full Chromium (new headless mode), as a real browser: the stripped-down headless shell refuses notifications
+  use: { channel: 'chromium', trace: 'off', viewport: { width: 1200, height: 900 } },
 });

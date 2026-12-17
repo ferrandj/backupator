@@ -91,3 +91,8 @@ a.btn { display: inline-block; text-decoration: none; word-break: break-all; }
 .small.ok { color: var(--ok); }
 .alert.info { border-color: #3056a8; }
 .save-note { margin-top: 14px; }
+
+/* notifications */
+.ok-line { color: var(--ok); font-weight: 600; }
+.card.device h3 { margin: 0 0 2px; }
+.card.device .row { flex-wrap: wrap; gap: 8px; }

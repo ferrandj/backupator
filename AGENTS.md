@@ -24,6 +24,7 @@ Change the Dockerfile, the entrypoint or anything about `/data` → run the cont
 
 | Path | What |
 | --- | --- |
+| `src/webpush.rs` | Web Push: RFC 8291 payload encryption (checked against the RFC example), VAPID ES256 tokens, allow-list of push services |
 | `src/crypto.rs` | Master key, key derivation (BLAKE3 with fixed contexts), hybrid ML-KEM-1024 + X25519 per object, XChaCha20-Poly1305 sealing, known-answer tests |
 | `src/keyfile.rs` | Text key file (armor + checksum), optional passphrase (Argon2id + XChaCha20-Poly1305) |
 | `src/repo.rs` | Repository format: config, keycheck, packs, index, trees, snapshots; `Repo` (open, fetch with retries, index cache) |
@@ -31,12 +32,12 @@ Change the Dockerfile, the entrypoint or anything about `/data` → run the cont
 | `src/restore.rs` | Resumable restore: `.name.bkp-part` files, journal in `<target>/.backupator-restore/`, pack cache, compare phase |
 | `src/check.rs` | Quick and deep verification of a destination |
 | `src/backend/` | `Backend` trait, `Folders` (browse/create folders of an account from its root, for the folder picker), `Retry`, `local.rs` (atomic writes), `pcloud.rs` (pCloud HTTP API), `gdrive.rs` (Google Drive API v3), `rclone.rs` (Proton Drive through `rclone rcd`) |
-| `src/app/` | Web app: `store.rs` (settings, keys in `/data`), `runner.rs` (one task at a time, history; refuses backups of a job still `draft`), `schedule.rs` (cron, catch-up; skips drafts), `server.rs` (axum routes, auth, CSRF header, CSP), `mcp.rs` (MCP server on `/mcp`: tokens, JSON-RPC, tools) |
+| `src/app/` | Web app: `store.rs` (settings, keys in `/data`), `runner.rs` (one task at a time, history; refuses backups of a job still `draft`), `schedule.rs` (cron, catch-up; skips drafts), `server.rs` (axum routes, auth, CSRF header, CSP), `mcp.rs` (MCP server on `/mcp`: tokens, JSON-RPC, tools), `push.rs` (notifications when a task ends, sent on a background thread) |
 | `src/main.rs` | CLI: `serve`, `keygen`, `snapshots`, `restore`, `backup`, `check` |
-| `web/` | Static UI (vanilla JS, French), embedded in the binary with `include_str!` |
+| `web/` | Static UI (vanilla JS, French), embedded in the binary with `include_str!`; installable web app (`manifest.webmanifest`, `sw.js` shows push notifications, PNG icons) |
 | `tests/` | `backup_restore.rs` (reliability), `api.rs`, `mcp.rs` (everything through MCP only), `pcloud.rs` (fake pCloud server in `common/`), `gdrive.rs` (fake Google Drive in `common/`, and the CLI), `rclone.rs` (real rclone, local storage), `rclone_faults.rs` (fake rclone: damage, failures, hangs), `format_fixture.rs` |
 | `tests/fixtures/repo-v1/` | A frozen v1 repository + its key: **every version must restore it byte for byte** |
-| `e2e/` | Playwright tests of the UI against the real binary |
+| `e2e/` | Playwright tests of the UI against the real binary, on the full Chromium (`channel: chromium`: the headless shell refuses notifications) |
 | `scripts/container-smoke.sh` | Smoke test of the built image (backup, restore, kill + resume, recreate, permissions) |
 | `docs/` | Logo and README screenshots |
 

@@ -64,7 +64,7 @@ const STATUS = { success: 'Réussi', warning: 'Avec avertissements', failed: 'É
 const KIND = { backup: 'Sauvegarde', restore: 'Restauration', check: 'Vérification' };
 const PHASE = { scan: 'Analyse des fichiers', index: 'Lecture de l’index', backup: 'Chiffrement et envoi', upload: 'Fin des envois', snapshot: 'Enregistrement', prepare: 'Préparation', restore: 'Restauration des fichiers', finish: 'Finalisation', snapshots: 'Lecture des sauvegardes', packs: 'Vérification des paquets', read: 'Lecture complète', done: 'Terminé' };
 
-let S = { settings: null, status: null, tab: 'jobs', restore: { job: null, snaps: [], snap: null, path: '', include: new Set() } };
+let S = { settings: null, status: null, tab: 'jobs', restore: { job: null, snaps: [], snap: null, path: '', include: new Set() }, push: { reg: null, sub: null, installPrompt: null } };
 
 // ------------------------------------------------------------------------------------------------ dialog
 
@@ -873,6 +873,143 @@ function renderMcp() {
   );
 }
 
+// ------------------------------------------------------------------------------------------------ notifications (web app)
+
+const PUSH_ID = 'bkp-push-id';
+const pushSupported = () => window.isSecureContext && 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+const isInstalled = () => window.matchMedia('(display-mode: standalone)').matches;
+
+function b64ToBytes(s) {
+  const t = (s + '='.repeat((4 - (s.length % 4)) % 4)).replace(/-/g, '+').replace(/_/g, '/');
+  return Uint8Array.from(atob(t), (c) => c.charCodeAt(0));
+}
+function bytesToB64(buf) {
+  return btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function defaultDeviceName() {
+  const ua = navigator.userAgent;
+  const os = /Android/.test(ua) ? 'Android' : /iPhone|iPad/.test(ua) ? 'iPhone' : /Windows/.test(ua) ? 'Windows' : /Mac OS/.test(ua) ? 'Mac' : /Linux/.test(ua) ? 'Linux' : 'Appareil';
+  const br = /SamsungBrowser/.test(ua) ? 'Samsung Internet' : /Edg\//.test(ua) ? 'Edge' : /Firefox\//.test(ua) ? 'Firefox' : /Chrome\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : 'navigateur';
+  return `${os} · ${br}`;
+}
+
+// Registers the service worker (it shows the notifications) and finds this device's subscription, if any.
+async function initPush() {
+  if (!pushSupported()) return;
+  try {
+    S.push.reg = await navigator.serviceWorker.register('/sw.js');
+    S.push.sub = await S.push.reg.pushManager.getSubscription();
+  } catch (e) {
+    S.push.error = e.message;
+  }
+  if (S.tab === 'notifications') render();
+}
+
+// This device, as the NAS knows it (null when not subscribed here).
+function myDevice() {
+  const id = localStorage.getItem(PUSH_ID);
+  return S.push.sub && id ? (S.settings.push.devices.find((d) => d.id === id) || null) : null;
+}
+
+async function enablePush(name) {
+  const perm = await Notification.requestPermission();
+  if (perm !== 'granted') throw new Error('Notifications refusées : autorisez-les pour ce site (voir plus bas).');
+  const key = S.settings.push.key;
+  if (!key) throw new Error('Le NAS ne peut pas créer sa clé de notifications (dossier /data en lecture seule ?).');
+  const reg = S.push.reg || await navigator.serviceWorker.ready;
+  let sub = await reg.pushManager.getSubscription();
+  // made for another Backupator (another key): replace it
+  if (sub && sub.options && sub.options.applicationServerKey && bytesToB64(sub.options.applicationServerKey) !== key) {
+    await sub.unsubscribe();
+    sub = null;
+  }
+  if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToBytes(key) });
+  const r = await api('POST', '/api/push/devices', { ...sub.toJSON(), name });
+  localStorage.setItem(PUSH_ID, r.device.id);
+  S.push.sub = sub;
+}
+
+async function disablePush() {
+  const me = myDevice();
+  if (S.push.sub) await S.push.sub.unsubscribe().catch(() => {});
+  S.push.sub = null;
+  if (me) await api('DELETE', `/api/push/devices/${me.id}`);
+  localStorage.removeItem(PUSH_ID);
+}
+
+async function testPush(deviceId) {
+  const r = await api('POST', '/api/push/test', deviceId ? { device_id: deviceId } : {});
+  const bad = r.results.filter((x) => !x.ok);
+  if (bad.length) toast(`Non envoyée à ${bad.map((x) => `${x.name} (${x.error})`).join(', ')}`);
+  else toast(r.results.length > 1 ? `Notification de test envoyée à ${r.results.length} appareils` : 'Notification de test envoyée');
+  await refreshSettings();
+}
+
+function renderNotifications() {
+  const root = $('#tab-notifications');
+  const devices = S.settings.push.devices;
+  const me = myDevice();
+  const here = [];
+  if (!window.isSecureContext) {
+    here.push(h('div', { class: 'alert bad' }, h('b', {}, 'Les notifications demandent une adresse https. '),
+      'Ouvrez Backupator par son adresse sécurisée (par exemple celle de votre tunnel Cloudflare, https://…), pas par http://adresse-du-NAS:port.'));
+  } else if (!pushSupported()) {
+    here.push(h('div', { class: 'alert bad' }, 'Ce navigateur ne reçoit pas de notifications push. Sur Android, utilisez Chrome, Samsung Internet ou Firefox. Sur iPhone (iOS 16.4 ou plus), ajoutez d’abord Backupator à l’écran d’accueil puis ouvrez-le depuis l’icône.'));
+  } else if (Notification.permission === 'denied') {
+    here.push(h('div', { class: 'alert bad' }, h('b', {}, 'Les notifications sont bloquées pour ce site. '),
+      'Android : appui long sur l’icône Backupator → Infos sur l’appli → Notifications → autoriser. Dans Chrome : ⋮ → Paramètres → Paramètres des sites → Notifications → autoriser ce site. Puis revenez ici.'));
+  } else if (me) {
+    here.push(h('p', { class: 'ok-line' }, `✅ Cet appareil (« ${me.name} ») reçoit les notifications, même quand l’app est fermée.`),
+      h('div', { class: 'row' },
+        h('button', { type: 'button', class: 'primary', onclick: (e) => withBusy(e.target, () => testPush(me.id)) }, 'Envoyer une notification de test'),
+        h('button', { type: 'button', onclick: (e) => withBusy(e.target, async () => { await disablePush(); toast('Notifications désactivées sur cet appareil'); await refreshSettings(); }) }, 'Désactiver sur cet appareil')));
+  } else {
+    const name = h('input', { type: 'text', value: defaultDeviceName(), maxlength: 60, placeholder: 'Nom de cet appareil (ex. Téléphone de Jérémie)' });
+    here.push(h('p', {}, 'Recevez une notification à la fin de chaque sauvegarde : réussie, avec des avertissements ou en échec. Elle arrive même quand l’app et le navigateur sont fermés.'),
+      h('label', {}, 'Nom de cet appareil'), name,
+      h('div', { class: 'row', style: 'margin-top:10px' },
+        h('button', { type: 'button', class: 'primary', onclick: (e) => withBusy(e.target, async () => {
+          await enablePush(name.value);
+          await refreshSettings();
+          toast('Notifications activées : envoi d’une notification de test…');
+          await testPush(localStorage.getItem(PUSH_ID));
+        }) }, 'Activer les notifications sur cet appareil')));
+  }
+  const install = isInstalled()
+    ? h('p', { class: 'small ok' }, '✅ Backupator est installé comme une application sur cet appareil.')
+    : S.push.installPrompt
+      ? h('div', {}, h('button', { type: 'button', onclick: async () => { const p = S.push.installPrompt; S.push.installPrompt = null; p.prompt(); await p.userChoice.catch(() => {}); render(); } }, '📲 Installer l’application'),
+        h('div', { class: 'help' }, 'Une icône Backupator sur l’écran d’accueil, qui s’ouvre en plein écran comme une app.'))
+      : h('div', { class: 'help' }, 'Pour l’avoir comme une application : dans Chrome, menu ⋮ → « Installer l’application » (ou « Ajouter à l’écran d’accueil »).');
+  const deviceCard = (d) => {
+    const cb = (field, label) => h('label', { class: 'inline' }, h('input', { type: 'checkbox', checked: d[field], onchange: (e) => withBusy(e.target, async () => { await api('PUT', `/api/push/devices/${d.id}`, { [field]: e.target.checked }); await refreshSettings(); }) }), label);
+    return h('div', { class: 'card device' },
+      h('div', { class: 'row spread' },
+        h('div', {}, h('h3', {}, d.name, ' ', me && me.id === d.id ? h('span', { class: 'badge success' }, 'cet appareil') : null),
+          h('div', { class: 'small muted' }, `${d.service} · ajouté le ${fmtDate(d.created)}`)),
+        h('div', { class: 'row' },
+          h('button', { type: 'button', onclick: (e) => withBusy(e.target, () => testPush(d.id)) }, 'Tester'),
+          h('button', { type: 'button', class: 'danger', onclick: async () => {
+            if (!await confirmBox('Retirer cet appareil ?', `« ${d.name} » ne recevra plus de notifications.`, 'Retirer')) return;
+            if (me && me.id === d.id) await disablePush(); else await api('DELETE', `/api/push/devices/${d.id}`);
+            await refreshSettings();
+          } }, 'Retirer'))),
+      h('div', { class: 'row' }, cb('on_success', 'Réussites'), cb('on_failure', 'Échecs et avertissements')),
+      d.last_error ? h('div', { class: 'small missing' }, `Dernier envoi en erreur : ${d.last_error}`) : d.last_ok ? h('div', { class: 'small muted' }, `Dernière notification remise au service : ${fmtDate(d.last_ok)}`) : null);
+  };
+  fill(root,
+    h('h2', {}, 'Notifications'),
+    h('div', { class: 'card' }, h('h3', {}, 'Sur cet appareil'), ...here, h('div', { style: 'margin-top:12px' }, install)),
+    h('h3', {}, 'Appareils qui reçoivent les notifications'),
+    devices.length ? devices.map(deviceCard) : h('div', { class: 'card empty' }, h('p', {}, 'Aucun appareil pour l’instant.')),
+    devices.length > 1 ? h('button', { type: 'button', onclick: (e) => withBusy(e.target, () => testPush(null)) }, 'Tester sur tous les appareils') : null,
+    h('div', { class: 'help', style: 'margin-top:14px' },
+      'Chaque notification est chiffrée pour l’appareil qui la reçoit : le service de notifications (celui de Google sur Android) la transporte sans pouvoir la lire. ',
+      'Si rien n’arrive quand l’app est fermée : Paramètres Android → Applications → Chrome → Batterie → « Sans restriction ».'),
+  );
+}
+
 // ------------------------------------------------------------------------------------------------ tabs
 
 function switchTab(t) {
@@ -891,11 +1028,20 @@ function render() {
   if (S.tab === 'keys') renderKeys();
   if (S.tab === 'accounts') renderAccounts();
   if (S.tab === 'mcp') renderMcp();
+  if (S.tab === 'notifications') renderNotifications();
 }
+
+// the browser offers to install the app: keep the offer for the button of the Notifications tab
+window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); S.push.installPrompt = e; if (S.tab === 'notifications') render(); });
+window.addEventListener('appinstalled', () => { S.push.installPrompt = null; if (S.tab === 'notifications') render(); });
 
 document.addEventListener('DOMContentLoaded', async () => {
   for (const b of document.querySelectorAll('#tabs button')) b.addEventListener('click', () => switchTab(b.dataset.tab));
   try { await refreshSettings(); } catch (e) { fill($('#alerts'), h('div', { class: 'alert bad' }, e.message)); }
+  // a notification opens the app on a given tab (?tab=history)
+  const wanted = new URLSearchParams(location.search).get('tab');
+  if (wanted && [...document.querySelectorAll('#tabs button')].some((b) => b.dataset.tab === wanted)) switchTab(wanted);
+  initPush();
   await refreshStatus();
   setInterval(refreshStatus, 1500);
   setInterval(() => { if (S.tab === 'jobs' && !$('#dialog').open) refreshSettings().catch(() => {}); }, 15000);

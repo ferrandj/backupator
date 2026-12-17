@@ -74,6 +74,7 @@ pub struct Runner {
     history: Mutex<Vec<RunRecord>>,
     wake: Condvar,
     next_id: AtomicU64,
+    notifier: Mutex<Arc<super::push::Notifier>>,
 }
 
 const HISTORY_MAX: usize = 500;
@@ -105,13 +106,24 @@ impl Runner {
         let history: Vec<RunRecord> = std::fs::read(store.dir.join("history.json")).ok().and_then(|r| serde_json::from_slice(&r).ok()).unwrap_or_default();
         let next = history.iter().map(|r| r.id).max().unwrap_or(0) + 1;
         Arc::new(Self {
-            store,
             queue: Mutex::new(VecDeque::new()),
             current: Mutex::new(None),
             history: Mutex::new(history),
             wake: Condvar::new(),
             next_id: AtomicU64::new(next),
+            notifier: Mutex::new(super::push::Notifier::new(store.clone())),
+            store,
         })
+    }
+
+    /// Who is told when a task ends (phones and browsers that subscribed).
+    pub fn notifier(&self) -> Arc<super::push::Notifier> {
+        self.notifier.lock().unwrap().clone()
+    }
+
+    /// Replaces the notifier (tests use one that talks to a local fake push service).
+    pub fn set_notifier(&self, n: Arc<super::push::Notifier>) {
+        *self.notifier.lock().unwrap() = n;
     }
 
     pub fn start(self: &Arc<Self>) {
@@ -219,6 +231,8 @@ impl Runner {
     }
 
     fn record(&self, rec: RunRecord) {
+        let notifier = self.notifier();
+        notifier.run_finished(&rec);
         let mut h = self.history.lock().unwrap();
         h.insert(0, rec);
         h.truncate(HISTORY_MAX);

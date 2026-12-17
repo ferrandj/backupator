@@ -5,6 +5,7 @@
 //! keys/<id>.key     key files                                             (0600)
 //! history.json      the last runs and their results
 //! schedule.json     when each schedule was last looked at (catch-up after downtime)
+//! vapid.key         the key that signs notifications sent to phones (Web Push)    (0600)
 //! cache/            local cache of the repositories' indexes (rebuilt automatically if lost)
 //! ```
 
@@ -189,6 +190,30 @@ pub struct Settings {
     pub keys: Vec<KeyMeta>,
     #[serde(default)]
     pub mcp_tokens: Vec<McpToken>,
+    #[serde(default)]
+    pub push_devices: Vec<PushDevice>,
+}
+
+/// A phone or browser that receives notifications (Web Push subscription).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct PushDevice {
+    pub id: String,
+    pub name: String,
+    pub created: String,
+    /// Where the push service takes messages for this device (never shown back to the browser).
+    pub endpoint: String,
+    /// The device's public key and secret (base64url): messages are encrypted for it alone.
+    pub p256dh: String,
+    pub auth: String,
+    #[serde(default = "yes")]
+    pub on_success: bool,
+    /// Failures and warnings.
+    #[serde(default = "yes")]
+    pub on_failure: bool,
+    #[serde(default)]
+    pub last_ok: String,
+    #[serde(default)]
+    pub last_error: String,
 }
 
 pub struct Store {
@@ -378,6 +403,20 @@ impl Store {
                 Box::new(Rclone::browser(self.proton_rcd(&a.id)?, &fs, "Proton Drive", &self.cache_dir().join("rclone-tmp")))
             }
         })
+    }
+
+    /// The key that signs notifications (created the first time it is needed).
+    pub fn vapid(&self) -> Result<crate::webpush::Vapid> {
+        let path = self.dir.join("vapid.key");
+        match fs::read(&path) {
+            Ok(raw) => crate::webpush::Vapid::from_bytes(&raw).with_context(|| format!("{} is damaged", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let v = crate::webpush::Vapid::generate();
+                write_private(&path, &v.to_bytes())?;
+                Ok(v)
+            }
+            Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
+        }
     }
 
     pub fn job(&self, id: &str) -> Result<Job> {

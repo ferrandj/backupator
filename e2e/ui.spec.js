@@ -381,6 +381,86 @@ test.describe('Backupator UI', () => {
     expect(errors).toEqual([]);
   });
 
+  test.describe('web app and notifications', () => {
+    test('installable web app: manifest, service worker, and a push message becomes a notification', async ({ page, context }) => {
+      app = await startApp();
+      await context.grantPermissions(['notifications'], { origin: app.base });
+      await page.goto(app.base);
+      // Chromium sees a valid web app manifest with installable icons
+      const manifest = await (await page.request.get(`${app.base}/manifest.webmanifest`)).json();
+      expect(manifest.display).toBe('standalone');
+      expect(manifest.icons.map((i) => i.purpose)).toEqual(['any', 'any', 'maskable']);
+      const cdp = await context.newCDPSession(page);
+      const regs = [];
+      cdp.on('ServiceWorker.workerRegistrationUpdated', (e) => regs.push(...e.registrations));
+      await cdp.send('ServiceWorker.enable');
+      // the page registers the service worker by itself
+      await expect.poll(async () => page.evaluate(async () => !!(await navigator.serviceWorker.getRegistration())?.active), { timeout: 10_000 }).toBe(true);
+      await expect.poll(() => regs.find((r) => r.scopeURL === `${app.base}/` && !r.isDeleted)).toBeTruthy();
+      const reg = regs.find((r) => r.scopeURL === `${app.base}/` && !r.isDeleted);
+      // a message as the NAS sends it (after decryption by the browser) becomes a notification
+      const msg = { title: '❌ Échec de la sauvegarde : Photos', body: 'pCloud injoignable', tag: 'j1-backup', url: '/?tab=history', status: 'failed' };
+      await cdp.send('ServiceWorker.deliverPushMessage', { origin: app.base, registrationId: reg.registrationId, data: JSON.stringify(msg) });
+      await expect.poll(async () => page.evaluate(async () => (await (await navigator.serviceWorker.ready).getNotifications()).map((n) => ({ title: n.title, body: n.body, tag: n.tag, badge: n.badge, icon: n.icon, sticky: n.requireInteraction, url: n.data.url }))), { timeout: 10_000 }).toHaveLength(1);
+      const [n] = await page.evaluate(async () => (await (await navigator.serviceWorker.ready).getNotifications()).map((n) => ({ title: n.title, body: n.body, tag: n.tag, badge: n.badge, icon: n.icon, sticky: n.requireInteraction, url: n.data.url })));
+      expect(n).toEqual({ title: msg.title, body: msg.body, tag: 'j1-backup', badge: `${app.base}/badge.png`, icon: `${app.base}/icon-192.png`, sticky: true, url: '/?tab=history' });
+      // the link of a notification opens the right tab
+      await page.goto(`${app.base}/?tab=history`);
+      await expect(page.locator('#tabs button[data-tab=history]')).toHaveClass(/active/);
+    });
+
+    test('Notifications tab: subscribe this phone, choose what it receives, remove it', async ({ page, context }) => {
+      app = await startApp();
+      const errors = [];
+      page.on('pageerror', (e) => errors.push(String(e)));
+      await context.grantPermissions(['notifications'], { origin: app.base });
+      // headless Chromium has no Google push service: the subscription is simulated, the rest is real
+      const ecdh = crypto.createECDH('prime256v1');
+      ecdh.generateKeys();
+      const fake = { endpoint: 'https://fcm.googleapis.com/fcm/send/e2e-fake', keys: { p256dh: ecdh.getPublicKey().toString('base64url'), auth: crypto.randomBytes(16).toString('base64url') } };
+      await page.addInitScript((fake) => {
+        let current = null;
+        const make = (options) => ({ endpoint: fake.endpoint, options, toJSON: () => ({ endpoint: fake.endpoint, expirationTime: null, keys: fake.keys }), unsubscribe: async () => { current = null; return true; } });
+        PushManager.prototype.getSubscription = async function () { return current; };
+        PushManager.prototype.subscribe = async function (options) { window.__subscribedWith = options; current = make(options); return current; };
+      }, fake);
+      // the test notification is not really sent to Google from here
+      let tests = 0;
+      await page.route('**/api/push/test', (r) => { tests += 1; r.fulfill({ json: { results: [{ id: 'x', name: 'Pixel de test', ok: true, error: null }] } }); });
+      await page.goto(app.base);
+      await page.getByRole('button', { name: 'Notifications' }).click();
+      const tab = page.locator('#tab-notifications');
+      await expect(tab).toContainText('Aucun appareil pour l’instant.');
+      await tab.locator('input[type=text]').fill('Pixel de test');
+      await tab.getByRole('button', { name: 'Activer les notifications sur cet appareil' }).click();
+      await expect(tab).toContainText('✅ Cet appareil (« Pixel de test ») reçoit les notifications');
+      await expect(page.locator('#toast')).toContainText('Notification de test envoyée');
+      expect(tests).toBe(1);
+      // subscribed with the NAS's own key
+      const settings = await (await page.request.get(`${app.base}/api/settings`)).json();
+      const used = await page.evaluate(() => btoa(String.fromCharCode(...new Uint8Array(window.__subscribedWith.applicationServerKey))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''));
+      expect(used).toBe(settings.push.key);
+      expect(await page.evaluate(() => window.__subscribedWith.userVisibleOnly)).toBe(true);
+      const card = tab.locator('.card.device');
+      await expect(card).toHaveCount(1);
+      await expect(card).toContainText('Google (Android, Chrome)');
+      await expect(card.locator('.badge')).toHaveText('cet appareil');
+      // only failures
+      await card.getByLabel('Réussites').uncheck();
+      await expect.poll(async () => (await (await page.request.get(`${app.base}/api/settings`)).json()).push.devices[0].on_success).toBe(false);
+      await page.reload();
+      await page.getByRole('button', { name: 'Notifications' }).click();
+      await expect(card.getByLabel('Réussites')).not.toBeChecked();
+      await expect(card.getByLabel('Échecs et avertissements')).toBeChecked();
+      // remove it
+      await card.getByRole('button', { name: 'Retirer' }).click();
+      await page.locator('#dialog').getByRole('button', { name: 'Retirer' }).click();
+      await expect(tab).toContainText('Aucun appareil pour l’instant.');
+      await expect(tab.getByRole('button', { name: 'Activer les notifications sur cet appareil' })).toBeVisible();
+      expect(errors).toEqual([]);
+    });
+  });
+
   test('first backup and full restore from the browser', async ({ page }) => {
     app = await startApp();
     const errors = [];

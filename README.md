@@ -20,6 +20,7 @@ Set it up once in a small web app, forget it, and restore anywhere with nothing 
 [Restore anywhere](#restore) ·
 [Reliability](#reliability-guarantees) ·
 [MCP / Claude](#manage-it-from-claude-mcp) ·
+[Phone notifications](#phone-app--notifications) ·
 [For contributors & agents](AGENTS.md)
 
 <img src="docs/screenshots/jobs.png" alt="Backupator: list of scheduled backups" width="860">
@@ -203,6 +204,35 @@ The MCP tab shows these snippets ready to copy, with your address and token.
 
 Each tool says whether it is read-only or destructive, so clients can ask you before deleting anything. The tools use the
 same code as the web app: same checks, same queue, same history.
+
+## Phone app & notifications
+
+Backupator installs on an Android phone as an app (a web app: nothing to download from a store) and sends a
+notification when a backup, a restore or a check ends: success, warnings or failure, **even when the app is closed**.
+
+1. Open Backupator on the phone **through its https address** (e.g. your Cloudflare tunnel). Browsers only allow
+   notifications on https pages (or on the machine itself), not on `http://NAS-address:port`.
+2. **Notifications** tab → *Installer l’application* (or Chrome menu ⋮ → *Installer l’application*).
+3. *Activer les notifications sur cet appareil*, allow them: a test notification arrives at once.
+4. Per device, choose *Réussites* and/or *Échecs et avertissements*. *Tester* sends a test notification at any time.
+
+How it works and what it protects:
+
+- Standard **Web Push**: the NAS sends the message to the phone's push service (Google's on Android), which wakes the
+  phone. The app does not need to be open, and there is nothing to poll.
+- Each message is **encrypted for that phone only** (RFC 8291: a fresh P-256 key pair and salt per message,
+  AES-128-GCM), so Google relays it without being able to read it. It is checked against the RFC's own example.
+- Requests are signed with Backupator's own **VAPID** key (RFC 8292, ES256, `/data/vapid.key`, 0600), so nobody else
+  can push to your devices.
+- The NAS only ever posts to the https endpoints of the known push services (Google, Mozilla, Apple, Microsoft): a
+  subscription cannot make it call another address. The page never gets a device's endpoint or keys back.
+- Sending happens in the background: a slow or unreachable push service never delays a backup. A busy service is
+  tried again; a device that uninstalled the app is forgotten.
+- The notification says what the history says (backup name, result, number of files): no key, no password, no
+  file content.
+- Behind Cloudflare Access, the manifest is fetched with your login cookie. The notifications themselves do not go
+  through Cloudflare.
+- If nothing arrives while the app is closed: Android Settings → Apps → Chrome → Battery → *Unrestricted*.
 
 ## Encryption
 
