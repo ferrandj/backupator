@@ -220,6 +220,27 @@ fn complete_management_through_mcp_only() {
     let status = app.ok(&tok, "get_status", json!({}));
     assert!(status["current"].is_null());
 
+    // a backup that fails is tried again later; the retry is visible and can be called off
+    let gone = t.path().join("gone");
+    std::fs::create_dir_all(&gone).unwrap();
+    let flaky = app.ok(
+        &tok,
+        "create_job",
+        json!({"name": "Disque USB", "source": gone, "key_id": key, "destination": {"type": "local", "path": t.path().join("dest3")}}),
+    )["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    std::fs::remove_dir(&gone).unwrap();
+    app.ok(&tok, "run_backup", json!({"job_id": flaky}));
+    app.ok(&tok, "wait_until_idle", json!({"timeout_seconds": 60}));
+    assert_eq!(app.ok(&tok, "get_history", json!({"limit": 1, "job_id": flaky}))["runs"][0]["status"], "retry");
+    let pending = app.ok(&tok, "get_status", json!({}))["pending"].clone();
+    assert_eq!(pending[0]["job_id"], flaky.as_str(), "{pending}");
+    assert_eq!(app.ok(&tok, "cancel_retry", json!({"job_id": flaky}))["cancelled"], true);
+    assert_eq!(app.ok(&tok, "get_status", json!({}))["pending"], json!([]));
+    app.ok(&tok, "delete_job", json!({"job_id": flaky}));
+
     // revoking its own token ends the access
     let tid = app.store.get().mcp_tokens[0].id.clone();
     app.ok(&tok, "revoke_mcp_token", json!({"token_id": tid}));

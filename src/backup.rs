@@ -586,6 +586,14 @@ pub fn backup(repo: &Repo, source: &Path, opts: &BackupOptions, mon: &Monitor) -
             packer.collect(&mut idx, true, mon)?;
             Ok(())
         })();
+        if let Err(e) = &run
+            && crate::progress::is_cancelled(e)
+            && packer.error.is_none()
+        {
+            // stopped on purpose (cancelled, app stopping): send the pack being filled too, so that every file read so
+            // far is kept for the next run (a failed upload is not retried here: the network is probably gone)
+            let _ = packer.flush(&mut idx, mon);
+        }
         packer.tx = None;
         // keep what was uploaded, even on failure: the next run will not upload it again
         let _ = packer.collect(&mut idx, true, mon);

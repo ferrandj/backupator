@@ -320,6 +320,15 @@ pub fn tools() -> Vec<Value> {
             false,
         ),
         tool(
+            "cancel_retry",
+            "Call off an automatic retry",
+            "A failed backup is tried again by itself later (get_status lists it under pending). This calls that attempt off; \
+the next run (run_backup or the schedule) still continues where the backup stopped.",
+            obj(json!({"job_id": job_id()}), &["job_id"]),
+            false,
+            false,
+        ),
+        tool(
             "cancel_task",
             "Cancel a task",
             "Cancel a queued or running task (ids in get_status).",
@@ -610,6 +619,7 @@ async fn call_tool(m: &Mcp, name: &str, a: &Value) -> Result<Value, String> {
             let deep = a.get("deep").and_then(Value::as_bool).unwrap_or(false);
             api(m, M::POST, &format!("/api/jobs/{}/check", enc(arg_str(a, "job_id")?)), Some(json!({"deep": deep}))).await
         }
+        "cancel_retry" => api(m, M::DELETE, &format!("/api/jobs/{}/retry", enc(arg_str(a, "job_id")?)), None).await,
         "cancel_task" => {
             let id = a.get("task_id").and_then(Value::as_u64).ok_or("missing argument task_id")?;
             api(m, M::POST, &format!("/api/tasks/{id}/cancel"), Some(json!({}))).await

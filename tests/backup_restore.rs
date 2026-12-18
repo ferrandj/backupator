@@ -253,6 +253,42 @@ fn interrupted_backup_continues_where_it_stopped() {
     assert_eq!(s.stats.bytes_read, 0);
 }
 
+/// Cancelled (or the app stopping) while the pack being filled is not full yet: that pack is sent before stopping,
+/// so every file read so far is kept, not only those of the packs already sent.
+#[test]
+fn cancelled_backup_keeps_every_file_already_read() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("src");
+    let mut rng = Rng::new(25);
+    for i in 0..30 {
+        write(&src, &format!("f{i:02}.bin"), &rng.bytes(300_000));
+    }
+    let b = Faulty::new(&t.path().join("dest"));
+    let repo = open(&b, &MasterKey::generate(), &t.path().join("cache"));
+    // big packs: the files read before the stop are all still in the pack being filled
+    let o = BackupOptions { pack_size: 64 << 20, compression: 19, ..opts("j") };
+    let mon = Arc::new(Monitor::new());
+    let watcher = {
+        let mon = mon.clone();
+        std::thread::spawn(move || {
+            while mon.snapshot().files_done < 8 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            mon.cancel();
+        })
+    };
+    let e = backup(&repo, &src, &o, &mon).unwrap_err();
+    watcher.join().unwrap();
+    assert!(is_cancelled(&e));
+    let kept = mon.snapshot().kept_files;
+    assert!(kept >= 8, "kept {kept}");
+    let s = backup(&repo, &src, &o, &Monitor::new()).unwrap();
+    assert_eq!(s.stats.files_resumed, kept);
+    let target = t.path().join("restored");
+    restore(&repo, &s, &target, &ropts(), &Monitor::new()).unwrap();
+    assert_same_tree(&src, &target);
+}
+
 /// Interrupted again and again (the container restarted during each attempt): every attempt adds to the previous
 /// ones, and the final snapshot is exact.
 #[test]
