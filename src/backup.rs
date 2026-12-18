@@ -9,8 +9,14 @@
 //!    interrupted backup does not upload it again next time.
 //! 4. The index, then the file list (tree), then the snapshot summary are written. A snapshot therefore only exists
 //!    once everything it refers to is safely stored.
+//! 5. While it runs (every minute or so) and when it stops early (error, cancellation, the container stopping), the
+//!    backup records locally, encrypted, the files it has completely saved: a checkpoint. The next run of the same job
+//!    starts from it and does not read those files again if they did not change. A checkpoint only ever lists files
+//!    whose every chunk is in a pack known to be at the destination, and it is checked again when it is used: a file
+//!    is only skipped when all its chunks are found in the index. It is deleted once the snapshot is written.
 
 use crate::backend::local::write_atomic;
+use crate::crypto::{ObjectKind, open_object, seal_object};
 use crate::progress::Monitor;
 use crate::repo::{
     CHUNK_AVG, CHUNK_MAX, CHUNK_MIN, ChunkId, Entry, EntryKind, Index, IndexPack, PACK_TARGET, PackBuilder, Repo, Snapshot, SnapshotStats, Tree, snapshot_name,
@@ -23,7 +29,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
 pub struct BackupOptions {
@@ -188,6 +194,93 @@ fn journal_append(path: &Path, p: &IndexPack) -> Result<()> {
     Ok(())
 }
 
+// ---- checkpoint of an interrupted backup (local, encrypted with the repository key)
+
+/// How often a running backup records what it has completely saved.
+const CHECKPOINT_EVERY: Duration = Duration::from_secs(60);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Checkpoint {
+    version: u32,
+    repo_id: String,
+    job: String,
+    source: String,
+    saved: String,
+    /// Files completely saved (content in packs that are at the destination).
+    files: Vec<Entry>,
+}
+
+fn checkpoint_path(repo: &Repo, job: &str) -> Option<PathBuf> {
+    repo.cache_dir().map(|d| d.join("resume").join(&blake3::hash(job.as_bytes()).to_hex()[..32]))
+}
+
+/// What an interrupted run of `job` had saved, by path. Anything unreadable is ignored (the files are just read again).
+fn checkpoint_read(repo: &Repo, job: &str, source: &Path) -> HashMap<Vec<u8>, Entry> {
+    let Some(path) = checkpoint_path(repo, job) else { return HashMap::new() };
+    let Ok(raw) = fs::read(&path) else { return HashMap::new() };
+    let cp = open_object(&repo.key, ObjectKind::Checkpoint, &raw, 4 << 30)
+        .and_then(|plain| ciborium::from_reader::<Checkpoint, _>(&plain[..]).map_err(|e| anyhow!("{e}")));
+    match cp {
+        Ok(cp) if cp.version == 1 && cp.repo_id == repo.config.repo_id && cp.job == job && cp.source == source.display().to_string() => {
+            cp.files.into_iter().filter(|e| e.kind == EntryKind::File && e.hash.len() == 32).map(|e| (e.path.clone(), e)).collect()
+        }
+        Ok(_) => HashMap::new(),
+        Err(e) => {
+            crate::log::warn(&format!("the checkpoint of \"{job}\" is unreadable, ignored: {e:#}"));
+            HashMap::new()
+        }
+    }
+}
+
+/// Record the files of `entries` that are completely saved: every chunk in the index (uploaded), not just queued.
+/// Files identical to the previous snapshot are left out (the next run finds them there anyway).
+fn checkpoint_write(repo: &Repo, job: &str, source: &Path, entries: &[Entry], idx: &Index, parent: &HashMap<Vec<u8>, Entry>, mon: &Monitor) {
+    let Some(path) = checkpoint_path(repo, job) else { return };
+    let mut kept_bytes = 0;
+    let mut kept = 0;
+    let files: Vec<Entry> = entries
+        .iter()
+        .filter(|e| e.kind == EntryKind::File && e.hash.len() == 32 && e.chunk_ids().all(|c| idx.contains(&c)))
+        .inspect(|e| {
+            kept += 1;
+            kept_bytes += e.size;
+        })
+        .filter(|e| parent.get(&e.path) != Some(*e))
+        .cloned()
+        .collect();
+    let cp = Checkpoint {
+        version: 1,
+        repo_id: repo.config.repo_id.clone(),
+        job: job.into(),
+        source: source.display().to_string(),
+        saved: chrono::Utc::now().to_rfc3339(),
+        files,
+    };
+    let mut plain = Vec::new();
+    if let Err(e) = ciborium::into_writer(&cp, &mut plain) {
+        crate::log::warn(&format!("cannot write the checkpoint: {e}"));
+        return;
+    }
+    match write_atomic(&path, &seal_object(&repo.key, ObjectKind::Checkpoint, &plain, 3)) {
+        Ok(()) => mon.update(|p| {
+            p.kept_files = kept;
+            p.kept_bytes = kept_bytes;
+        }),
+        Err(e) => crate::log::warn(&format!("cannot write the checkpoint: {e:#}")),
+    }
+}
+
+fn checkpoint_remove(repo: &Repo, job: &str) {
+    if let Some(p) = checkpoint_path(repo, job) {
+        let _ = fs::remove_file(p);
+    }
+}
+
+/// Is there an interrupted backup of `job` to resume? (what the UI shows)
+pub fn has_checkpoint(repo: &Repo, job: &str) -> bool {
+    checkpoint_path(repo, job).map(|p| p.exists()).unwrap_or(false)
+}
+
 struct Packer<'a> {
     repo: &'a Repo,
     opts: &'a BackupOptions,
@@ -350,6 +443,11 @@ pub fn backup(repo: &Repo, source: &Path, opts: &BackupOptions, mon: &Monitor) -
         },
         None => HashMap::new(),
     };
+    // files an interrupted run of this job had already saved
+    let resume = checkpoint_read(repo, &opts.job, source);
+    if !resume.is_empty() {
+        crate::log::info(&format!("\"{}\": resuming an interrupted backup, {} file(s) already saved", opts.job, resume.len()));
+    }
 
     let seed = repo.key.cdc_seed();
     let threads = opts.upload_threads.max(1);
@@ -390,10 +488,16 @@ pub fn backup(repo: &Repo, source: &Path, opts: &BackupOptions, mon: &Monitor) -
             uploaded: 0,
         };
 
-        let run = (|| -> Result<Vec<Entry>> {
+        let mut entries: Vec<Entry> = Vec::with_capacity(items.len());
+        let mut last_checkpoint = Instant::now();
+        let run = (|| -> Result<()> {
             mon.update(|p| p.phase = "backup".into());
-            let mut entries = Vec::with_capacity(items.len());
             for it in &items {
+                if last_checkpoint.elapsed() >= CHECKPOINT_EVERY {
+                    packer.collect(&mut idx, false, mon)?;
+                    checkpoint_write(repo, &opts.job, source, &entries, &idx, &parent, mon);
+                    last_checkpoint = Instant::now();
+                }
                 mon.check()?;
                 let ft = it.meta.file_type();
                 if ft.is_dir() {
@@ -419,20 +523,29 @@ pub fn backup(repo: &Repo, source: &Path, opts: &BackupOptions, mon: &Monitor) -
                 // regular file
                 let mut e = base_entry(it, EntryKind::File);
                 mon.update(|p| p.current = it.abs.display().to_string());
-                if let Some(prev) = parent.get(&it.rel)
-                    && prev.kind == EntryKind::File
-                    && prev.size == e.size
-                    && prev.mtime == e.mtime
-                    && prev.mtime_ns == e.mtime_ns
-                    && prev.ctime == e.ctime
-                    && prev.ctime_ns == e.ctime_ns
-                    && prev.hash.len() == 32
-                    && prev.chunk_ids().all(|c| packer.has(&idx, &c))
-                {
+                let same = |prev: &Entry| {
+                    prev.kind == EntryKind::File
+                        && prev.size == e.size
+                        && prev.mtime == e.mtime
+                        && prev.mtime_ns == e.mtime_ns
+                        && prev.ctime == e.ctime
+                        && prev.ctime_ns == e.ctime_ns
+                        && prev.hash.len() == 32
+                        && prev.chunk_ids().all(|c| packer.has(&idx, &c))
+                };
+                let from_parent = parent.get(&it.rel).filter(|p| same(p));
+                let from_resume = if from_parent.is_none() { resume.get(&it.rel).filter(|p| same(p)) } else { None };
+                if let Some(prev) = from_parent.or(from_resume) {
                     e.hash = prev.hash.clone();
                     e.chunks = prev.chunks.clone();
                     stats.files += 1;
-                    stats.files_unchanged += 1;
+                    if from_resume.is_some() {
+                        stats.files_resumed += 1;
+                        stats.files_changed += 1;
+                        mon.update(|p| p.resumed_files += 1);
+                    } else {
+                        stats.files_unchanged += 1;
+                    }
                     stats.bytes += e.size;
                     mon.update(|p| {
                         p.files_done += 1;
@@ -471,7 +584,7 @@ pub fn backup(repo: &Repo, source: &Path, opts: &BackupOptions, mon: &Monitor) -
             mon.update(|p| p.phase = "upload".into());
             packer.tx = None; // upload threads stop when the queue is empty
             packer.collect(&mut idx, true, mon)?;
-            Ok(entries)
+            Ok(())
         })();
         packer.tx = None;
         // keep what was uploaded, even on failure: the next run will not upload it again
@@ -479,7 +592,11 @@ pub fn backup(repo: &Repo, source: &Path, opts: &BackupOptions, mon: &Monitor) -
         let flushed = packer.write_index(&mut idx);
         stats.packs = packer.stats_packs;
         stats.uploaded_bytes = packer.uploaded;
-        let entries = run?;
+        if run.is_err() || flushed.is_err() {
+            // stopped early: remember what is completely saved, the next run continues from there
+            checkpoint_write(repo, &opts.job, source, &entries, &idx, &parent, mon);
+        }
+        run?;
         flushed?;
         Ok(entries)
     });
@@ -499,6 +616,7 @@ pub fn backup(repo: &Repo, source: &Path, opts: &BackupOptions, mon: &Monitor) -
         warnings,
     };
     let snap = repo.write_snapshot(snap, &Tree { version: 1, entries })?;
+    checkpoint_remove(repo, &opts.job);
     mon.update(|p| p.phase = "done".into());
     Ok(snap)
 }

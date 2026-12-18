@@ -235,6 +235,19 @@ fn notifications_reach_the_phone_encrypted_and_signed() {
     let got = push.take();
     assert_eq!(got.len(), 1);
     let n = phone.open(&got[0], &server_key, &audience);
+    assert_eq!(n["title"], "⏳ Sauvegarde interrompue, nouvel essai prévu : Docs");
+    assert_eq!(n["status"], "retry");
+    assert!(n["body"].as_str().unwrap().contains("Nouvel essai automatique"), "{n}");
+    // the same notification slot: the final result replaces it on the phone
+    assert_eq!(n["tag"], format!("{job}-backup"));
+    // the last automatic attempt fails too: that is a failure
+    app.runner.set_retry_delays(vec![]);
+    assert!(app.runner.cancel_retry(&job));
+    app.ok("POST", &format!("/api/jobs/{job}/run"), None);
+    app.settle();
+    let got = push.take();
+    assert_eq!(got.len(), 1);
+    let n = phone.open(&got[0], &server_key, &audience);
     assert_eq!(n["title"], "❌ Échec de la sauvegarde : Docs");
     assert_eq!(n["status"], "failed");
 

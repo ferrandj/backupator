@@ -94,7 +94,8 @@ impl Notifier {
 
     /// Called when a task ends: notifies, in the background, the devices that want this kind of result.
     pub fn run_finished(self: &Arc<Self>, rec: &RunRecord) {
-        if rec.status == "cancelled" {
+        // cancelled by the user, or interrupted by a stop of the app (it resumes by itself): nothing to report
+        if rec.status == "cancelled" || rec.status == "interrupted" {
             return;
         }
         let failure = rec.status != "success";
@@ -214,6 +215,7 @@ pub fn payload_for(rec: &RunRecord) -> Vec<u8> {
     let title = match (rec.kind.as_str(), rec.status.as_str()) {
         ("backup", "success") => format!("✅ Sauvegarde réussie : {job}"),
         ("backup", "warning") => format!("⚠️ Sauvegarde faite, avec des avertissements : {job}"),
+        ("backup", "retry") => format!("⏳ Sauvegarde interrompue, nouvel essai prévu : {job}"),
         ("backup", _) => format!("❌ Échec de la sauvegarde : {job}"),
         ("restore", "success") => format!("✅ Restauration terminée : {job}"),
         ("restore", "warning") => format!("⚠️ Restauration terminée, avec des avertissements : {job}"),

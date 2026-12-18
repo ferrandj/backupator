@@ -271,8 +271,18 @@ must be restored byte for byte by every future version.
 - **Every version is complete:** each backup is a full snapshot you can restore on its own; unchanged data is shared
   between them. Nothing is ever deleted at the destination (there is no automatic pruning yet: see
   [Limitations](#limitations)).
-- **Interrupted backup** (container stopped, NAS rebooted, network down): the next run picks up where it stopped, the
-  packs that were already uploaded are not sent again. A backup only becomes visible once it is complete.
+- **Interrupted backup** (container stopped, NAS rebooted, network down): the next run picks up where it stopped. The
+  packs that were already uploaded are not sent again, and the files that were completely saved are not even read again
+  (a local, encrypted checkpoint lists them; it is checked against the destination's index before it is trusted). A
+  backup only becomes visible once it is complete.
+- **Failed backup → tried again by itself:** 5 min, 30 min, 2 h and 4 h later, each attempt continuing where the
+  previous one stopped. The card shows the time of the next attempt (« Ne pas réessayer » calls it off) and a
+  **« Reprendre »** button. The phone gets one notification, replaced by the final result.
+- **Container update / restart in the middle of a backup:** never a failure. On `docker stop` the backup stops cleanly
+  (in-flight uploads finish, the checkpoint is written), it appears as « Interrompue, reprend toute seule », and it
+  continues by itself when the new container starts. Even a hard kill loses nothing that was uploaded (`resume.json` in
+  `/data` remembers what was running). An interrupted restore or check is started again the same way. Give the app
+  time to stop cleanly with `stop_grace_period: 2m` (in the compose file).
 - **Interrupted restore:** start the same restore again and it continues where it stopped, even in the middle of a large
   file. Files are written to a hidden `.name.bkp-part` file and only get their real name once **verified** against
   their hash; what was already written is checked again on resume (a damaged part is redone, never trusted).
@@ -326,6 +336,9 @@ Backup ↔ restore must be 100 % reliable; this is what the tests prove on every
 | Restore on another machine | Only the key file is needed; the local cache and settings are never required | `full_roundtrip_of_every_edge_case_restored_elsewhere`, container smoke test (CLI) |
 | Wrong key | Refused with a clear message, nothing is written | `wrong_key_cannot_restore` |
 | Backup interrupted at any point | Snapshot written last, objects immutable and content-addressed; the next run completes and every earlier version stays restorable | `interrupted_backup_resumes_without_uploading_again` |
+| Backup interrupted again and again | Each attempt continues the previous ones (checkpoint), files changed meanwhile are read again, the result restores exactly | `interrupted_backup_continues_where_it_stopped`, `backup_interrupted_many_times_*` |
+| Damaged, foreign or stale checkpoint | Authenticated with the key, tied to the repository and job, every file re-checked against the index: never a wrong file | `bad_checkpoints_are_ignored_and_never_give_a_wrong_file` |
+| Failure, container update, hard kill | Tried again later / paused and continued at the next start, never reported as failed | `tests/resume.rs`, browser tests (SIGTERM in the middle of a backup) |
 | Restore interrupted at any point | Journal + verified part files; resumes to an identical result, without downloading again what is done | `restore_interrupted_anywhere_resumes_to_an_identical_tree`, `resumed_restore_does_not_download_again_*`, container smoke test (process killed) |
 | Damaged part file / file deleted meanwhile | Re-verified on resume, redone | `big_file_restore_continues_inside_the_file_*`, `resume_restores_a_file_deleted_*` |
 | Data damaged at the destination or in transit | Authenticated encryption + hashes: detected, retried, reported, never restored silently | `corrupted_destination_*`, `damage_in_transit_*`, crypto bit-flip tests |
@@ -343,7 +356,9 @@ proton/           Proton Drive sessions, one rclone config per account          
 keys/<id>.key     the encryption keys                                        (0600)
 history.json      the last runs and their results
 schedule.json     when each schedule last ran (missed runs are caught up after downtime)
-cache/            local copy of the destinations' indexes (rebuilt automatically if lost)
+resume.json       tasks to continue by themselves (after a failure, or stopped by an update); absent when there is none
+cache/            local copy of the destinations' indexes (rebuilt automatically if lost), and the encrypted
+                  checkpoints of interrupted backups
 ```
 
 Settings survive restarts, updates and re-creating the container. **The backups themselves do not depend on

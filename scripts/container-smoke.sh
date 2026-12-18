@@ -30,7 +30,7 @@ wait_up() { for _ in $(seq 1 60); do curl -fs "http://127.0.0.1:$PORT/healthz" >
 wait_idle() {
   for _ in $(seq 1 240); do
     S=$(curl -fsS "http://127.0.0.1:$PORT/api/status")
-    if [ "$(echo "$S" | json 'd["current"] is None and not d["queue"]')" = "True" ]; then return 0; fi
+    if [ "$(echo "$S" | json 'd["current"] is None and not d["queue"] and not d.get("pending")')" = "True" ]; then return 0; fi
     sleep 0.5
   done
   fail "task did not finish"
@@ -80,6 +80,24 @@ echo "== incremental backup: nothing changed, nothing uploaded"
 api -X POST "http://127.0.0.1:$PORT/api/jobs/$JOB/run" >/dev/null
 wait_idle
 [ "$(curl -fsS "http://127.0.0.1:$PORT/api/history" | json 'd["runs"][0]["details"]["packs"]')" = "0" ] || fail "unchanged data was uploaded again"
+
+echo "== container updated in the middle of a backup: it stops cleanly and continues by itself"
+mkdir -p "$WORK/src/big"
+for i in $(seq 1 30); do head -c 3000000 /dev/urandom > "$WORK/src/big/f$i.bin"; done
+BIG=$(api -X POST "http://127.0.0.1:$PORT/api/jobs" -d "{\"name\":\"big\",\"source\":\"/sources/big\",\"key_id\":\"$KEY\",\"compression\":19,\"destination\":{\"type\":\"local\",\"path\":\"/backups/big\"}}" | json 'd["job"]["id"]')
+api -X POST "http://127.0.0.1:$PORT/api/jobs/$BIG/run" >/dev/null
+for _ in $(seq 1 600); do
+  [ "$(curl -fsS "http://127.0.0.1:$PORT/api/status" | json '(d["current"] or {}).get("progress", {}).get("files_done", 0) >= 5')" = "True" ] && break
+  sleep 0.1
+done
+docker stop -t 60 "$NAME" >/dev/null
+[ "$(docker inspect -f '{{.State.ExitCode}}' "$NAME")" = "0" ] || fail "the app did not stop cleanly"
+docker logs "$NAME" 2>&1 | grep -q "it continues at the next start" || fail "the backup was not paused"
+docker start "$NAME" >/dev/null; wait_up; wait_idle
+RUNS=$(curl -fsS "http://127.0.0.1:$PORT/api/history")
+[ "$(echo "$RUNS" | json 'd["runs"][0]["trigger"] + ":" + d["runs"][0]["status"]')" = "resume:success" ] || fail "the backup did not continue after the update: $(echo "$RUNS" | head -c 600)"
+[ "$(echo "$RUNS" | json 'd["runs"][1]["status"]')" = "interrupted" ] || fail "the update was not recorded as a pause"
+[ "$(echo "$RUNS" | json 'd["runs"][0]["details"]["files_resumed"] >= 3')" = "True" ] || fail "the resumed backup started over"
 
 echo "== restore through the API"
 api -X POST "http://127.0.0.1:$PORT/api/jobs/$JOB/restore" -d '{"snapshot":"latest","target":"/restore/api"}' >/dev/null

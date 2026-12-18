@@ -203,6 +203,155 @@ fn interrupted_backup_resumes_without_uploading_again() {
     }
 }
 
+/// A backup that stopped half way continues where it was: the files it had completely saved are not read again,
+/// files changed in the meantime are, and the result restores exactly.
+#[test]
+fn interrupted_backup_continues_where_it_stopped() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("src");
+    let mut rng = Rng::new(21);
+    for i in 0..40 {
+        write(&src, &format!("dir{}/file{i:02}.bin", i % 4), &rng.bytes(300_000));
+    }
+    let total: u64 = 40 * 300_000;
+    let b = Faulty::new(&t.path().join("dest"));
+    let key = MasterKey::generate();
+    let cache = t.path().join("cache");
+    let repo = open(&b, &key, &cache);
+
+    // stops after a dozen uploads (network gone)
+    b.fail_puts_after.store(12, Ordering::SeqCst);
+    let mon = Monitor::new();
+    assert!(backup(&repo, &src, &opts("j"), &mon).is_err());
+    let kept = mon.snapshot().kept_files;
+    assert!(kept > 3 && kept < 40, "kept {kept}");
+
+    // meanwhile one of the saved files changes, one is added, one is deleted
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    write(&src, "dir0/file00.bin", b"changed after the interruption");
+    write(&src, "dir1/new.txt", b"new");
+    fs::remove_file(src.join("dir3/file39.bin")).unwrap();
+
+    b.heal();
+    let mon = Monitor::new();
+    let s = backup(&repo, &src, &opts("j"), &mon).unwrap();
+    assert!(s.warnings.is_empty(), "{:?}", s.warnings);
+    assert!(s.stats.files_resumed >= kept - 1, "resumed {} of {kept}", s.stats.files_resumed);
+    assert!(s.stats.bytes_read < total - (kept - 1) * 300_000 + 1000, "read {} again", s.stats.bytes_read);
+    assert_eq!(mon.snapshot().resumed_files, s.stats.files_resumed);
+
+    let target = t.path().join("restored");
+    let other = elsewhere(&b, &key);
+    restore(&other, &other.find_snapshot("latest").unwrap(), &target, &ropts(), &Monitor::new()).unwrap();
+    assert_same_tree(&src, &target);
+    assert!(check(&other, true, &Monitor::new()).unwrap().ok());
+
+    // the checkpoint is gone once the backup is complete: the next run is a normal incremental one
+    assert!(!fs::read_dir(cache.join(&repo.config.repo_id).join("resume")).unwrap().any(|_| true));
+    let s = backup(&repo, &src, &opts("j"), &Monitor::new()).unwrap();
+    assert_eq!(s.stats.files_resumed, 0);
+    assert_eq!(s.stats.bytes_read, 0);
+}
+
+/// Interrupted again and again (the container restarted during each attempt): every attempt adds to the previous
+/// ones, and the final snapshot is exact.
+#[test]
+fn backup_interrupted_many_times_gets_there_and_restores_exactly() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("src");
+    edge_case_tree(&src, &mut Rng::new(22));
+    let mut rng = Rng::new(23);
+    for i in 0..24 {
+        write(&src, &format!("bulk/{i:02}.bin"), &rng.bytes(250_000));
+    }
+    let b = Faulty::new(&t.path().join("dest"));
+    let key = MasterKey::generate();
+    let cache = t.path().join("cache");
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
+        assert!(attempts < 60, "never finished");
+        // a fresh process each time: the repository is opened again, only the local cache survives
+        let repo = open(&b, &key, &cache);
+        b.reset_counters();
+        b.fail_puts_after.store(4, Ordering::SeqCst);
+        if backup(&repo, &src, &opts("j"), &Monitor::new()).is_ok() {
+            break;
+        }
+    }
+    assert!(attempts > 3);
+    let other = elsewhere(&b, &key);
+    let snaps = other.list_snapshots().unwrap();
+    assert_eq!(snaps.len(), 1);
+    let target = t.path().join("restored");
+    restore(&other, &snaps[0], &target, &ropts(), &Monitor::new()).unwrap();
+    assert_same_tree(&src, &target);
+    assert!(check(&other, true, &Monitor::new()).unwrap().ok());
+}
+
+/// A damaged, foreign or stale checkpoint is never trusted blindly.
+#[test]
+fn bad_checkpoints_are_ignored_and_never_give_a_wrong_file() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("src");
+    let mut rng = Rng::new(24);
+    for i in 0..20 {
+        write(&src, &format!("f{i:02}.bin"), &rng.bytes(300_000));
+    }
+    let b = Faulty::new(&t.path().join("dest"));
+    let key = MasterKey::generate();
+    let cache = t.path().join("cache");
+    let repo = open(&b, &key, &cache);
+    b.fail_puts_after.store(8, Ordering::SeqCst);
+    assert!(backup(&repo, &src, &opts("j"), &Monitor::new()).is_err());
+    b.heal();
+    let dir = cache.join(&repo.config.repo_id).join("resume");
+    let cp = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+    let good = fs::read(&cp).unwrap();
+
+    // another job does not use it
+    let s = backup(&repo, &src, &opts("other"), &Monitor::new()).unwrap();
+    assert_eq!(s.stats.files_resumed, 0);
+
+    // damaged: ignored, everything read again
+    let mut bad = good.clone();
+    let i = bad.len() - 10;
+    bad[i] ^= 1;
+    fs::write(&cp, &bad).unwrap();
+    let s = backup(&repo, &src, &opts("j"), &Monitor::new()).unwrap();
+    assert_eq!(s.stats.files_resumed, 0);
+
+    // written with another key: ignored
+    let other_key = MasterKey::generate();
+    let b2 = Faulty::new(&t.path().join("dest2"));
+    let repo2 = open(&b2, &other_key, &t.path().join("cache2"));
+    b2.fail_puts_after.store(8, Ordering::SeqCst);
+    assert!(backup(&repo2, &src, &opts("k"), &Monitor::new()).is_err());
+    let foreign = fs::read_dir(t.path().join("cache2").join(&repo2.config.repo_id).join("resume")).unwrap().next().unwrap().unwrap().path();
+    fs::create_dir_all(&dir).unwrap();
+    fs::copy(&foreign, dir.join(foreign.file_name().unwrap())).unwrap();
+    let s = backup(&repo, &src, &opts("k"), &Monitor::new()).unwrap();
+    assert_eq!(s.stats.files_resumed, 0);
+
+    // stale: the packs it lists are gone from the destination (destination emptied and reused): files read again
+    let t2 = tempfile::tempdir().unwrap();
+    let b3 = Faulty::new(&t2.path().join("dest"));
+    let cache3 = t2.path().join("cache");
+    let repo3 = open(&b3, &key, &cache3);
+    b3.fail_puts_after.store(8, Ordering::SeqCst);
+    assert!(backup(&repo3, &src, &opts("j"), &Monitor::new()).is_err());
+    b3.heal();
+    fs::remove_dir_all(t2.path().join("dest/packs")).unwrap();
+    let _ = fs::remove_dir_all(t2.path().join("dest/index"));
+    let _ = fs::remove_file(cache3.join(&repo3.config.repo_id).join("index.cbor"));
+    let s = backup(&repo3, &src, &opts("j"), &Monitor::new()).unwrap();
+    assert_eq!(s.stats.files_resumed, 0);
+    let target = t2.path().join("restored");
+    restore(&repo3, &s, &target, &ropts(), &Monitor::new()).unwrap();
+    assert_same_tree(&src, &target);
+    assert!(check(&repo3, true, &Monitor::new()).unwrap().ok());
+}
+
 #[test]
 fn interrupted_backup_with_local_cache_lost_still_correct() {
     let t = tempfile::tempdir().unwrap();

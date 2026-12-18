@@ -13,6 +13,9 @@ services:
     # To update: docker compose pull && docker compose up -d   (or let Watchtower do it, see the label below)
     container_name: backupator
     restart: unless-stopped
+    # On an update or a restart, a backup in progress stops cleanly (it finishes the uploads in flight and records where
+    # it was), then continues by itself when the container is back. Give it the time to do so.
+    stop_grace_period: 2m
     security_opt:
       - no-new-privileges:true
     ports:

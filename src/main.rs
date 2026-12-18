@@ -302,7 +302,7 @@ fn serve() -> Result<()> {
     let runner = Runner::new(store.clone());
     runner.start();
     schedule::spawn(store.clone(), runner.clone());
-    let state = server::AppState::new(store, runner, version, auth);
+    let state = server::AppState::new(store, runner.clone(), version, auth);
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     rt.block_on(async move {
         let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await.with_context(|| format!("cannot listen on port {port}"))?;
@@ -310,10 +310,14 @@ fn serve() -> Result<()> {
         let port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
         log::info(&format!("listening on http://0.0.0.0:{port}"));
         axum::serve(listener, server::router(state))
-            .with_graceful_shutdown(async {
+            .with_graceful_shutdown(async move {
                 let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal");
                 tokio::select! { _ = term.recv() => {}, _ = tokio::signal::ctrl_c() => {} }
                 log::info("stopping");
+                // a backup or restore in progress stops cleanly and records where it was: it continues at the next start
+                // (compose gives the app up to 2 minutes; even a hard stop loses nothing that was uploaded)
+                let r = runner.clone();
+                let _ = tokio::task::spawn_blocking(move || r.shutdown(std::time::Duration::from_secs(100))).await;
             })
             .await?;
         anyhow::Ok(())

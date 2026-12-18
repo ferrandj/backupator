@@ -126,6 +126,9 @@ pub struct SnapshotStats {
     pub uploaded_bytes: u64,
     pub packs: u64,
     pub skipped: u64,
+    /// Files not read again because an interrupted run of the same job had already saved them.
+    #[serde(default)]
+    pub files_resumed: u64,
     pub duration_secs: f64,
 }
 

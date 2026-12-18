@@ -9,8 +9,8 @@ const crypto = require('crypto');
 
 const BIN = process.env.BACKUPATOR_BIN || path.join(__dirname, '..', 'target', 'debug', 'backupator');
 
-async function startApp(env = {}) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bkp-e2e-'));
+async function startApp(env = {}, reuse = null) {
+  const dir = reuse || fs.mkdtempSync(path.join(os.tmpdir(), 'bkp-e2e-'));
   // PORT=0: the app takes a free port and logs it, so parallel tests never talk to each other's app
   const proc = spawn(BIN, ['serve'], { env: { ...process.env, DATA_DIR: path.join(dir, 'data'), PORT: '0', TZ: 'Europe/Paris', ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
   let log = '';
@@ -459,6 +459,69 @@ test.describe('Backupator UI', () => {
       await expect(tab.getByRole('button', { name: 'Activer les notifications sur cet appareil' })).toBeVisible();
       expect(errors).toEqual([]);
     });
+  });
+
+  // calls the API the way the page does
+  const call = async (base, method, url, body) => {
+    const r = await fetch(base + url, { method, headers: { 'content-type': 'application/json', 'x-backupator': '1' }, body: body ? JSON.stringify(body) : undefined });
+    const v = await r.json();
+    if (!r.ok) throw new Error(`${method} ${url}: ${JSON.stringify(v)}`);
+    return v;
+  };
+  const newJob = async (a, src, compression = 3) => {
+    const key = (await call(a.base, 'POST', '/api/keys', { name: 'k' })).key.id;
+    return (await call(a.base, 'POST', '/api/jobs', { name: 'Photos', source: src, key_id: key, compression, destination: { type: 'local', path: path.join(a.dir, 'dest') } })).job.id;
+  };
+
+  test('a failed backup is tried again by itself, and « Reprendre » continues it', async ({ page }) => {
+    app = await startApp();
+    const src = makeSource(app.dir);
+    const job = await newJob(app, src);
+    // the folder disappears (disk not mounted): the backup fails, a new attempt is planned
+    fs.renameSync(src, src + '-away');
+    await call(app.base, 'POST', `/api/jobs/${job}/run`);
+    await page.goto(app.base);
+    const card = page.locator('#tab-jobs .card', { hasText: 'Photos' });
+    await expect(card.locator('.badge.retry')).toHaveText('Échec, nouvel essai prévu', { timeout: 20_000 });
+    await expect(card).toContainText('⏳ Nouvel essai automatique à');
+    await expect(card).toContainText('continue là où elle s’est arrêtée');
+    await expect(page.locator('#activity')).toContainText('Reprise automatique prévue');
+    // the user calls the automatic attempt off, then resumes by hand once the folder is back
+    await card.getByText('Ne pas réessayer').click();
+    await expect(card).not.toContainText('⏳ Nouvel essai automatique');
+    expect((await call(app.base, 'GET', '/api/status')).pending).toEqual([]);
+    fs.renameSync(src + '-away', src);
+    await card.getByRole('button', { name: 'Reprendre' }).click();
+    await expect(card.locator('.badge.success')).toBeVisible({ timeout: 30_000 });
+    await expect(card.getByRole('button', { name: 'Sauvegarder maintenant' })).toBeVisible();
+  });
+
+  test('updating the container in the middle of a backup: it stops cleanly and continues by itself', async ({ page }) => {
+    app = await startApp();
+    const src = path.join(app.dir, 'sources', 'big');
+    fs.mkdirSync(src, { recursive: true });
+    for (let i = 0; i < 40; i++) fs.writeFileSync(path.join(src, `f${i}.bin`), crypto.randomBytes(1_500_000));
+    // slow compression: long enough to be stopped half way
+    const job = await newJob(app, src, 19);
+    await call(app.base, 'POST', `/api/jobs/${job}/run`);
+    await expect.poll(async () => { const c = (await call(app.base, 'GET', '/api/status')).current; return c ? c.progress.files_done : 0; }, { timeout: 60_000 }).toBeGreaterThan(10);
+    // docker stop / update: SIGTERM
+    const exited = new Promise((r) => app.proc.on('exit', (code) => r(code)));
+    app.proc.kill('SIGTERM');
+    expect(await exited).toBe(0);
+    expect(app.log()).toContain('it continues at the next start');
+    expect(fs.existsSync(path.join(app.dir, 'data', 'resume.json'))).toBe(true);
+
+    // the new container starts on the same data: the backup continues where it was, and is not an « Échec »
+    app = await startApp({}, app.dir);
+    await page.goto(app.base);
+    const card = page.locator('#tab-jobs .card', { hasText: 'Photos' });
+    await expect(card.locator('.badge.success')).toBeVisible({ timeout: 60_000 });
+    const runs = (await call(app.base, 'GET', '/api/history')).runs;
+    expect(runs.map((r) => `${r.trigger}:${r.status}`)).toEqual(['resume:success', 'manual:interrupted']);
+    expect(runs[0].details.files_resumed).toBeGreaterThan(5);
+    await page.click('#tabs button[data-tab=history]');
+    await expect(page.locator('#tab-history .badge.interrupted')).toHaveText('Interrompue, reprend toute seule');
   });
 
   test('first backup and full restore from the browser', async ({ page }) => {

@@ -60,7 +60,10 @@ const fmtBytes = (n) => {
 };
 const fmtDate = (s) => (s ? new Date(s).toLocaleString('fr-FR', { dateStyle: 'medium', timeStyle: 'short' }) : '—');
 const fmtDur = (s) => (s < 60 ? `${Math.round(s)} s` : s < 3600 ? `${Math.round(s / 60)} min` : `${(s / 3600).toFixed(1)} h`);
-const STATUS = { success: 'Réussi', warning: 'Avec avertissements', failed: 'Échec', cancelled: 'Annulé' };
+const STATUS = { success: 'Réussi', warning: 'Avec avertissements', failed: 'Échec', cancelled: 'Annulé', retry: 'Échec, nouvel essai prévu', interrupted: 'Interrompue, reprend toute seule' };
+// a backup that stopped before the end: the next run continues where it stopped
+const RESUMABLE = new Set(['failed', 'cancelled', 'retry', 'interrupted']);
+const fmtTime = (iso) => new Date(iso).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
 const KIND = { backup: 'Sauvegarde', restore: 'Restauration', check: 'Vérification' };
 const PHASE = { scan: 'Analyse des fichiers', index: 'Lecture de l’index', backup: 'Chiffrement et envoi', upload: 'Fin des envois', snapshot: 'Enregistrement', prepare: 'Préparation', restore: 'Restauration des fichiers', finish: 'Finalisation', snapshots: 'Lecture des sauvegardes', packs: 'Vérification des paquets', read: 'Lecture complète', done: 'Terminé' };
 
@@ -181,7 +184,8 @@ async function refreshStatus() {
 function renderActivity() {
   const box = $('#activity');
   const st = S.status;
-  if (!st || (!st.current && !st.queue.length)) { box.hidden = true; return; }
+  const pending = (st && st.pending) || [];
+  if (!st || (!st.current && !st.queue.length && !pending.length)) { box.hidden = true; return; }
   box.hidden = false;
   box.className = 'card';
   const c = st.current;
@@ -196,8 +200,14 @@ function renderActivity() {
       h('div', { class: 'progress' }, h('div', { style: `width:${pct.toFixed(1)}%` })),
       h('div', { class: 'small muted' },
         `${PHASE[p.phase] || p.phase} · ${p.files_done}/${p.files_total} fichiers · ${fmtBytes(p.bytes_done)} / ${fmtBytes(p.bytes_total)} · ${c.task.kind.type === 'restore' ? 'téléchargé' : 'envoyé'} ${fmtBytes(p.transferred)} · depuis ${fmtDate(c.started)}`),
+      p.resumed_files ? h('div', { class: 'small ok' }, `Reprise : ${p.resumed_files} fichier${p.resumed_files > 1 ? 's' : ''} déjà enregistré${p.resumed_files > 1 ? 's' : ''} lors de l’essai précédent, ni relu${p.resumed_files > 1 ? 's' : ''} ni renvoyé${p.resumed_files > 1 ? 's' : ''}.`) : null,
       p.current ? h('div', { class: 'small muted mono' }, p.current) : null,
     );
+  }
+  if (pending.length) {
+    parts.push(h('div', { class: 'small', style: 'margin-top:8px' }, 'Reprise automatique prévue : ',
+      pending.map((p) => h('span', { class: 'badge retry', style: 'margin-right:6px', title: p.reason }, `${KIND[p.kind.type]} ${p.job_name} à ${fmtTime(p.at)} `,
+        h('a', { onclick: () => api('DELETE', `/api/jobs/${p.job_id}/retry`).then(() => { refreshStatus(); refreshSettings(); }), title: 'Ne pas réessayer automatiquement' }, '✕')))));
   }
   if (st.queue.length) {
     parts.push(h('div', { class: 'small', style: 'margin-top:8px' }, 'En attente : ',
@@ -264,7 +274,21 @@ function renderJobs() {
   for (const k of s.keys.filter((k) => !k.exported)) {
     alerts.push(h('div', { class: 'alert bad' }, h('b', {}, 'Clé non sauvegardée : '), `« ${k.name} ». Sans elle, aucune restauration n’est possible (même par vous). `, h('a', { onclick: () => switchTab('keys') }, 'Télécharger la clé')));
   }
-  const cards = s.jobs.map(({ job, last, next_run, last_success, missing, problem }) => job.draft ? draftCard(job, missing || [], problem) : h('div', { class: 'card' },
+  const cards = s.jobs.map(({ job, last, next_run, last_success, missing, problem, retry }) => job.draft ? draftCard(job, missing || [], problem) : jobCard(job, last, next_run, last_success, retry));
+  fill(root,
+    ...alerts,
+    h('div', { class: 'row spread' }, h('h2', {}, 'Sauvegardes'), h('button', { type: 'button', class: 'primary', onclick: () => jobForm(null) }, '+ Nouvelle sauvegarde')),
+    cards.length ? cards : h('div', { class: 'card empty' },
+      s.keys.length ? null : h('p', {}, '1. Créez une clé de chiffrement (onglet Clés) et téléchargez-la.'),
+      s.accounts.length ? null : h('p', {}, '2. Connectez votre compte pCloud (onglet Providers).'),
+      h('p', {}, 'Puis créez une sauvegarde : un dossier, une destination, une planification. Enregistrez-la (même incomplète), puis cliquez sur « Démarrer » quand elle est prête.')),
+  );
+}
+
+function jobCard(job, last, next_run, last_success, retry) {
+  const running = S.status && ((S.status.current && S.status.current.task.job_id === job.id && S.status.current.task.kind.type === 'backup') || S.status.queue.some((t) => t.job_id === job.id && t.kind.type === 'backup'));
+  const resumable = !running && last && RESUMABLE.has(last.status);
+  return h('div', { class: 'card' },
     h('div', { class: 'row spread' },
       h('div', {},
         h('h3', {}, job.name, ' ', job.enabled ? null : h('span', { class: 'badge' }, 'désactivée')),
@@ -275,20 +299,15 @@ function renderJobs() {
       next_run ? ` · prochaine : ${fmtDate(next_run)}` : '',
       last_success ? ` · dernière réussie : ${fmtDate(last_success)}` : ''),
     last && last.message ? h('div', { class: 'small muted' }, `Dernier résultat (${fmtDate(last.finished)}) : ${last.message}`) : null,
+    retry ? h('div', { class: 'small resume' }, `⏳ Nouvel essai automatique à ${fmtTime(retry.at)} (essai ${retry.attempt + 1}). `,
+      h('a', { onclick: () => api('DELETE', `/api/jobs/${job.id}/retry`).then(() => { toast('Essai automatique annulé'); refreshSettings(); refreshStatus(); }) }, 'Ne pas réessayer')) : null,
+    resumable ? h('div', { class: 'small resume' }, 'Interrompue avant la fin : « Reprendre » continue là où elle s’est arrêtée (ce qui est déjà envoyé n’est ni relu ni renvoyé).') : null,
     h('div', { class: 'row', style: 'margin-top:10px' },
-      h('button', { type: 'button', class: 'primary', onclick: (e) => withBusy(e.target, async () => { await api('POST', `/api/jobs/${job.id}/run`); toast('Sauvegarde lancée'); refreshStatus(); }) }, 'Sauvegarder maintenant'),
+      h('button', { type: 'button', class: 'primary', onclick: (e) => withBusy(e.target, async () => { await api('POST', `/api/jobs/${job.id}/run`); toast(resumable ? 'Reprise lancée' : 'Sauvegarde lancée'); refreshStatus(); refreshSettings(); }) }, resumable ? 'Reprendre' : 'Sauvegarder maintenant'),
       h('button', { type: 'button', onclick: () => { S.restore.job = job.id; switchTab('restore'); } }, 'Restaurer…'),
       h('button', { type: 'button', onclick: () => jobForm(job) }, 'Modifier'),
       h('button', { type: 'button', onclick: () => checkForm(job) }, 'Vérifier'),
-      deleteJobBtn(job))));
-  fill(root,
-    ...alerts,
-    h('div', { class: 'row spread' }, h('h2', {}, 'Sauvegardes'), h('button', { type: 'button', class: 'primary', onclick: () => jobForm(null) }, '+ Nouvelle sauvegarde')),
-    cards.length ? cards : h('div', { class: 'card empty' },
-      s.keys.length ? null : h('p', {}, '1. Créez une clé de chiffrement (onglet Clés) et téléchargez-la.'),
-      s.accounts.length ? null : h('p', {}, '2. Connectez votre compte pCloud (onglet Providers).'),
-      h('p', {}, 'Puis créez une sauvegarde : un dossier, une destination, une planification. Enregistrez-la (même incomplète), puis cliquez sur « Démarrer » quand elle est prête.')),
-  );
+      deleteJobBtn(job)));
 }
 
 const PRESETS = [

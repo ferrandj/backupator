@@ -37,6 +37,8 @@ textarea { min-height: 90px; font-family: ui-monospace, monospace; font-size: 13
 .badge { display: inline-block; padding: 2px 8px; border-radius: 99px; font-size: 12px; font-weight: 700; background: var(--bg); color: var(--muted); }
 .badge.success { background: #e3f5ea; color: var(--ok); } .badge.warning { background: #fdf3e1; color: var(--warn); }
 .badge.failed { background: #fbe7e5; color: var(--bad); } .badge.cancelled { background: var(--bg); }
+.badge.retry, .badge.interrupted { background: #fdf3e1; color: var(--warn); }
+.small.resume { margin: 6px 0; color: var(--warn); }
 @media (prefers-color-scheme: dark) { .badge.success, .badge.warning, .badge.failed { background: var(--bg); } }
 .alert { border-left: 4px solid var(--warn); background: var(--card); padding: 10px 14px; border-radius: 8px; margin-bottom: 10px; }
 .alert.bad { border-color: var(--bad); }

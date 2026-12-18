@@ -126,6 +126,7 @@ fn api_routes() -> Router<Arc<AppState>> {
         .route("/api/jobs/{id}", put(update_job).delete(delete_job))
         .route("/api/jobs/{id}/run", post(run_job))
         .route("/api/jobs/{id}/start", post(start_job))
+        .route("/api/jobs/{id}/retry", delete(cancel_retry))
         .route("/api/jobs/{id}/check", post(check_job))
         .route("/api/jobs/{id}/restore", post(restore_job))
         .route("/api/jobs/{id}/snapshots", get(snapshots))
@@ -215,6 +216,8 @@ async fn status(State(st): S) -> ApiResult {
         "timezone": std::env::var("TZ").unwrap_or_else(|_| "UTC".into()),
         "current": st.runner.current(),
         "queue": st.runner.queue(),
+        // tasks that start again on their own: after a failure, or interrupted by a stop of the app
+        "pending": st.runner.pending(),
     })))
 }
 
@@ -222,6 +225,7 @@ async fn settings(State(st): S) -> ApiResult {
     let s = st.store.get();
     let history = st.runner.history();
     let now = chrono::Local::now();
+    let pending = st.runner.pending();
     let jobs: Vec<Value> = s
         .jobs
         .iter()
@@ -241,6 +245,7 @@ async fn settings(State(st): S) -> ApiResult {
                 "last_success": last_ok.map(|r| r.finished.clone()),
                 "missing": missing,
                 "problem": problem,
+                "retry": pending.iter().find(|p| p.job_id == j.id && p.kind == TaskKind::Backup),
             })
         })
         .collect();
@@ -794,6 +799,11 @@ async fn delete_job(State(st): S, AxPath(id): AxPath<String>) -> ApiResult {
         Ok(())
     })?;
     Ok(Json(json!({ "ok": true })))
+}
+
+async fn cancel_retry(State(st): S, AxPath(id): AxPath<String>) -> ApiResult {
+    st.store.job(&id)?;
+    Ok(Json(json!({ "cancelled": st.runner.cancel_retry(&id) })))
 }
 
 async fn run_job(State(st): S, AxPath(id): AxPath<String>) -> ApiResult {

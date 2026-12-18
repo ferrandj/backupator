@@ -14,6 +14,11 @@ pub struct Progress {
     /// Bytes sent to (backup) or received from (restore) the destination.
     pub transferred: u64,
     pub current: String,
+    /// Files whose saving is already complete and recorded for a resume (backup), and their size.
+    pub kept_files: u64,
+    pub kept_bytes: u64,
+    /// Files that were not read again because an interrupted backup had already saved them.
+    pub resumed_files: u64,
 }
 
 #[derive(Default)]

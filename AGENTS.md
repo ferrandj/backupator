@@ -28,7 +28,7 @@ Change the Dockerfile, the entrypoint or anything about `/data` → run the cont
 | `src/crypto.rs` | Master key, key derivation (BLAKE3 with fixed contexts), hybrid ML-KEM-1024 + X25519 per object, XChaCha20-Poly1305 sealing, known-answer tests |
 | `src/keyfile.rs` | Text key file (armor + checksum), optional passphrase (Argon2id + XChaCha20-Poly1305) |
 | `src/repo.rs` | Repository format: config, keycheck, packs, index, trees, snapshots; `Repo` (open, fetch with retries, index cache) |
-| `src/backup.rs` | Scan, keyed FastCDC chunking, dedup, packs, upload pool, pending-packs journal (resume) |
+| `src/backup.rs` | Scan, keyed FastCDC chunking, dedup, packs, upload pool, pending-packs journal and encrypted checkpoint (resume) |
 | `src/restore.rs` | Resumable restore: `.name.bkp-part` files, journal in `<target>/.backupator-restore/`, pack cache, compare phase |
 | `src/check.rs` | Quick and deep verification of a destination |
 | `src/backend/` | `Backend` trait, `Folders` (browse/create folders of an account from its root, for the folder picker), `Retry`, `local.rs` (atomic writes), `pcloud.rs` (pCloud HTTP API), `gdrive.rs` (Google Drive API v3), `rclone.rs` (Proton Drive through `rclone rcd`) |
@@ -52,7 +52,9 @@ Change the Dockerfile, the entrypoint or anything about `/data` → run the cont
    its hash before it gets its final name; a part file is re-verified on resume. Do not add a "fast path" that skips it.
 3. **Crash safety.** Objects are immutable and content-addressed; the snapshot is written last; local files are written
    atomically (temp file, fsync, rename, fsync of the folder). An interruption at any point must leave every earlier
-   snapshot restorable and the next run able to complete.
+   snapshot restorable and the next run able to complete. A checkpoint only lists files whose every chunk is in the
+   index, and is re-checked against the index when used: keep both checks. A stop of the app (SIGTERM) is never a
+   failure: `Runner::shutdown` pauses the task and `resume.json` continues it at the next start.
 4. **No secret leaves the NAS in clear.** Not file names, not sizes in clear, not the key. The pCloud password is never
    stored, and only sent once inside TLS in a POST body (never in a URL). Keys and settings in `/data` are `0600`. Never log secrets or tokens.
 5. **Restore anywhere.** A restore must only need the key file and access to the destination, never `/data` or the cache.

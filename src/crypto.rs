@@ -52,6 +52,8 @@ pub enum ObjectKind {
     Index = 2,
     Snapshot = 3,
     KeyCheck = 4,
+    /// Local only: what an interrupted backup already saved (never stored at the destination).
+    Checkpoint = 5,
 }
 
 impl ObjectKind {
@@ -61,6 +63,7 @@ impl ObjectKind {
             2 => Self::Index,
             3 => Self::Snapshot,
             4 => Self::KeyCheck,
+            5 => Self::Checkpoint,
             _ => bail!("unknown object kind {v}"),
         })
     }

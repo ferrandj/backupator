@@ -176,7 +176,9 @@ Start with get_overview (backups, keys, storage accounts) and get_status (what i
 container (usually under /sources) to a folder of a storage account, encrypted with one key. Backups, restores and checks run one at a time in a \
 queue: run_backup / restore / check_backup only queue a task; follow it with get_status or wait_until_idle, then read the result \
 with get_history. Restores go to a folder of the container (usually under /restore); an interrupted restore is resumed by starting \
-the same restore again. Never delete a key that may still be needed: without it the backups made with it cannot be read. \
+the same restore again. A failed backup is tried again by itself later (get_status lists it under pending), and a backup \
+interrupted by a stop of the app continues by itself when it starts again; run_backup also continues an interrupted backup where it \
+stopped. Never delete a key that may still be needed: without it the backups made with it cannot be read. \
 Schedules are cron expressions (minute hour day month weekday) in the container's time zone.";
 
 // ------------------------------------------------------------------------------------------------ tools
@@ -304,7 +306,7 @@ pub fn tools() -> Vec<Value> {
         tool(
             "run_backup",
             "Back up now",
-            "Queue a backup of this job now (incremental: only what changed is sent).",
+            "Queue a backup of this job now (incremental: only what changed is sent; an interrupted backup continues where it stopped).",
             obj(json!({"job_id": job_id()}), &["job_id"]),
             false,
             false,
