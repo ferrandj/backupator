@@ -199,7 +199,7 @@ The MCP tab shows these snippets ready to copy, with your address and token.
 | Overview | `get_overview` (everything at once), `get_status`, `get_history`, `wait_until_idle` |
 | Backups | `create_job` (`draft` to prepare one, incomplete, that runs nothing), `start_job`, `update_job` (only the fields given), `delete_job` (the backed-up data stays), `run_backup`, `check_backup` (`deep` to decrypt everything), `cancel_task`, `test_destination`, `browse_folders` |
 | Versions & restore | `list_snapshots`, `browse_snapshot`, `restore` (a version, all or part of it, to any folder; resumes if interrupted) |
-| Keys | `create_key`, `import_key`, `export_key`, `delete_key` |
+| Keys | `create_key`, `import_key`, `delete_key` (no export: a key is only downloaded from the web page, with the download password) |
 | Providers & access | `add_pcloud_account`, `remove_pcloud_account`, `revoke_mcp_token` |
 
 Each tool says whether it is read-only or destructive, so clients can ask you before deleting anything. The tools use the
@@ -261,6 +261,14 @@ must be restored byte for byte by every future version.
   until you do), and store a copy **off the NAS**: if the NAS dies, the key in `/data` dies with it.
 - Anyone who has the key file and access to your pCloud folder can read the backups. Protect the file with a passphrase
   when you download it if it is stored somewhere shared.
+- The key is kept unencrypted on the NAS (`/data/keys`, readable by the app's user only), because scheduled backups must
+  run without you. Whoever administers the NAS can read it, as they can read the original files.
+- **Download password:** downloading a key from the web page always asks for a password you choose (stored as an
+  Argon2id hash). Choose it as soon as the app is installed: the first person to open the page can. MCP clients cannot
+  export keys at all, and the `keys` folder is never included in a backup, even if you back up the folder that holds
+  `/data`. Forgotten? Delete the file `key-password` in `/data`, then choose a new one.
+- This does not replace a password on the app itself (`AUTH_USER` / `AUTH_PASSWORD`): whoever opens the page can still
+  restore files to a folder of the NAS.
 - There is no recovery: a lost key means the backups are unreadable, by design.
 
 ## Incremental, deduplicated, resumable
@@ -354,6 +362,7 @@ Backup ↔ restore must be 100 % reliable; this is what the tests prove on every
 settings.json     accounts (pCloud and Google tokens), backup jobs, key names   (0600)
 proton/           Proton Drive sessions, one rclone config per account           (0700, files 0600)
 keys/<id>.key     the encryption keys                                        (0600)
+key-password      hash of the download password (delete it to choose a new one) (0600)
 history.json      the last runs and their results
 schedule.json     when each schedule last ran (missed runs are caught up after downtime)
 resume.json       tasks to continue by themselves (after a failure, or stopped by an update); absent when there is none

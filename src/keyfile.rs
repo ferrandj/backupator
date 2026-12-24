@@ -74,6 +74,29 @@ fn kdf(pass: &str, salt: &[u8], params: KdfParams) -> Result<Zeroizing<[u8; 32]>
     Ok(out)
 }
 
+/// What is kept of a password that is only ever checked: `argon2id$m$t$p$salt$hash`.
+pub fn hash_password(password: &str, params: KdfParams) -> Result<String> {
+    let salt = random_bytes::<16>();
+    let h = kdf(password, &salt, params)?;
+    Ok(format!("argon2id${}${}${}${}${}", params.m_kib, params.t, params.p, hex::encode(salt), hex::encode(*h)))
+}
+
+/// Is it the password of `stored`? A damaged `stored` is an error, never a match.
+pub fn verify_password(password: &str, stored: &str) -> Result<bool> {
+    let bad = || anyhow!("the stored password is damaged");
+    let f: Vec<&str> = stored.trim().split('$').collect();
+    ensure!(f.len() == 6 && f[0] == "argon2id", bad());
+    let n = |i: usize| f[i].parse::<u32>().map_err(|_| bad());
+    let params = KdfParams { m_kib: n(1)?, t: n(2)?, p: n(3)? };
+    ensure!(params.m_kib <= 4 * 1024 * 1024 && params.t <= 64 && params.p <= 64, bad());
+    let salt = hex::decode(f[4]).map_err(|_| bad())?;
+    let want = hex::decode(f[5]).map_err(|_| bad())?;
+    ensure!(want.len() == 32, bad());
+    let got = kdf(password, &salt, params)?;
+    // comparing hashes of both values: the time taken says nothing about them
+    Ok(blake3::hash(&*got) == blake3::hash(&want))
+}
+
 /// Key file text protected by a passphrase.
 pub fn export_encrypted(key: &MasterKey, name: Option<&str>, passphrase: &str, params: KdfParams) -> Result<String> {
     ensure!(!passphrase.is_empty(), "empty passphrase");
@@ -192,6 +215,18 @@ mod tests {
         assert!(import(&l3.join("\n"), None).is_err());
         assert!(import("hello", None).is_err());
         assert!(import(BEGIN_PLAIN, None).is_err());
+    }
+
+    #[test]
+    fn password_hashes() {
+        let p = KdfParams { m_kib: 64, t: 1, p: 1 };
+        let h = hash_password("correct horse", p).unwrap();
+        assert!(!h.contains("horse") && h != hash_password("correct horse", p).unwrap(), "salted");
+        assert!(verify_password("correct horse", &h).unwrap());
+        assert!(!verify_password("correct horsf", &h).unwrap() && !verify_password("", &h).unwrap());
+        for damaged in ["", "x", "argon2id$64$1$1$00$", &h[..h.len() - 2]] {
+            assert!(verify_password("correct horse", damaged).is_err(), "{damaged}");
+        }
     }
 
     #[test]

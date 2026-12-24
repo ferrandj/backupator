@@ -274,6 +274,9 @@ function renderJobs() {
   for (const k of s.keys.filter((k) => !k.exported)) {
     alerts.push(h('div', { class: 'alert bad' }, h('b', {}, 'Clé non sauvegardée : '), `« ${k.name} ». Sans elle, aucune restauration n’est possible (même par vous). `, h('a', { onclick: () => switchTab('keys') }, 'Télécharger la clé')));
   }
+  if (s.keys.length && !s.key_password_set) {
+    alerts.push(h('div', { class: 'alert warning' }, h('b', {}, 'Téléchargement des clés non protégé : '), 'choisissez le mot de passe qui sera demandé avant tout téléchargement. ', h('a', { onclick: keyPasswordForm }, 'Choisir un mot de passe')));
+  }
   const cards = s.jobs.map(({ job, last, next_run, last_success, missing, problem, retry }) => job.draft ? draftCard(job, missing || [], problem) : jobCard(job, last, next_run, last_success, retry));
   fill(root,
     ...alerts,
@@ -578,19 +581,71 @@ function renderRestore() {
 function exportForm(k) {
   const pass = h('input', { type: 'password', autocomplete: 'new-password' });
   const pass2 = h('input', { type: 'password', autocomplete: 'new-password' });
+  const isSet = S.settings.key_password_set;
+  const dl = h('input', { type: 'password', id: 'dl-password', autocomplete: isSet ? 'current-password' : 'new-password' });
+  const dl2 = h('input', { type: 'password', id: 'dl-password2', autocomplete: 'new-password' });
   openDialog(`Télécharger la clé « ${k.name} »`, h('div', {},
     h('p', {}, 'Gardez ce fichier en lieu sûr, HORS du NAS (gestionnaire de mots de passe, clé USB dans un tiroir, impression papier…). Avec lui et l’accès à pCloud, vous pouvez tout restaurer depuis n’importe quelle machine. Sans lui, personne ne peut rien restaurer.'),
+    h('h3', {}, isSet ? '1. Autoriser le téléchargement' : '1. Choisir un mot de passe de téléchargement'),
+    isSet ? [h('label', {}, 'Mot de passe de téléchargement'), dl]
+      : [h('div', { class: 'help' }, 'Il sera demandé à chaque téléchargement d’une clé depuis cette page. Les sauvegardes automatiques n’en ont pas besoin.'),
+        h('label', {}, 'Nouveau mot de passe (10 caractères minimum)'), dl, h('label', {}, 'Confirmer'), dl2],
+    h('h3', {}, '2. Protéger le fichier téléchargé'),
     h('label', {}, 'Phrase de passe (facultative mais recommandée)'), pass,
     h('label', {}, 'Confirmer la phrase de passe'), pass2,
     h('div', { class: 'help' }, 'Avec une phrase de passe, le fichier est lui-même chiffré (Argon2id + XChaCha20-Poly1305) : il faudra la phrase pour l’importer. Ne l’oubliez pas.')),
   [h('button', { type: 'button', onclick: closeDialog }, 'Fermer'),
     h('button', { type: 'button', class: 'primary', onclick: (e) => withBusy(e.target, async () => {
       if (pass.value !== pass2.value) throw new Error('Les deux phrases de passe sont différentes');
-      const r = await api('POST', `/api/keys/${k.id}/export`, { passphrase: pass.value });
+      if (!isSet) {
+        if (dl.value !== dl2.value) throw new Error('Les deux mots de passe de téléchargement sont différents');
+        await keyPasswordCall('/api/key-password', { new: dl.value });
+        await refreshSettings();
+      }
+      let r;
+      try {
+        r = await keyPasswordCall(`/api/keys/${k.id}/export`, { password: dl.value, passphrase: pass.value });
+      } catch (err) {
+        // chosen, but the download failed: the form now asks for the password just chosen
+        if (!isSet) exportForm(k);
+        throw err;
+      }
       download(r.filename, r.text);
       closeDialog();
       refreshSettings();
     }) }, 'Télécharger')]);
+}
+
+const KEY_PASSWORD_ERRORS = {
+  'wrong download password': 'Mot de passe de téléchargement incorrect',
+  'choose a download password first': 'Choisissez d’abord un mot de passe de téléchargement (rechargez la page)',
+  'the download password must have at least 10 characters': 'Le mot de passe de téléchargement doit avoir au moins 10 caractères',
+  'another password is being checked, try again': 'Un autre mot de passe est en cours de vérification, réessayez',
+};
+async function keyPasswordCall(url, body) {
+  try { return await api('POST', url, body); } catch (e) { throw new Error(KEY_PASSWORD_ERRORS[e.message] || e.message); }
+}
+
+// Choose or change the password asked before a key is downloaded.
+function keyPasswordForm() {
+  const isSet = S.settings.key_password_set;
+  const cur = h('input', { type: 'password', autocomplete: 'current-password' });
+  const a = h('input', { type: 'password', autocomplete: 'new-password' });
+  const b = h('input', { type: 'password', autocomplete: 'new-password' });
+  openDialog('Mot de passe de téléchargement', h('div', {},
+    h('p', {}, 'Il est demandé à chaque téléchargement d’une clé. Il ne protège pas les fichiers de clé déjà téléchargés, et les sauvegardes automatiques n’en ont pas besoin.'),
+    isSet ? [h('label', {}, 'Mot de passe actuel'), cur] : null,
+    h('label', {}, 'Nouveau mot de passe (10 caractères minimum)'), a,
+    h('label', {}, 'Confirmer'), b,
+    isSet ? h('div', { class: 'help' }, 'Oublié ? Supprimez le fichier « key-password » du dossier de données de Backupator sur le NAS, puis choisissez-en un nouveau ici.') : null),
+  [h('button', { type: 'button', onclick: closeDialog }, 'Annuler'),
+    h('button', { type: 'button', class: 'primary', onclick: (e) => withBusy(e.target, async () => {
+      if (a.value !== b.value) throw new Error('Les deux mots de passe sont différents');
+      await keyPasswordCall('/api/key-password', { current: cur.value, new: a.value });
+      closeDialog();
+      toast('Mot de passe de téléchargement enregistré');
+      refreshSettings();
+    }) }, 'Enregistrer')]);
 }
 
 function importForm() {
@@ -626,6 +681,10 @@ function renderKeys() {
       h('div', { class: 'row' },
         h('button', { type: 'button', class: k.exported ? '' : 'primary', onclick: () => exportForm(k) }, 'Télécharger'),
         h('button', { type: 'button', class: 'danger', onclick: async () => { if (await confirmBox('Supprimer la clé de ce NAS ?', 'Les sauvegardes faites avec cette clé ne seront plus restaurables qu’avec une copie de la clé. Assurez-vous d’en avoir une.', 'Supprimer')) { try { await api('DELETE', `/api/keys/${k.id}`); refreshSettings(); } catch (e) { toast(e.message); } } } }, 'Supprimer'))))),
+    h('div', { class: 'card row spread', id: 'key-password' },
+      h('div', {}, h('h3', {}, 'Mot de passe de téléchargement'),
+        h('div', { class: 'small muted' }, s.key_password_set ? 'Demandé avant tout téléchargement d’une clé.' : 'Pas encore choisi : choisissez-le maintenant, avant que quelqu’un d’autre ne le fasse.')),
+      h('button', { type: 'button', class: s.key_password_set ? '' : 'primary', onclick: keyPasswordForm }, s.key_password_set ? 'Changer' : 'Choisir')),
     h('div', { class: 'card' }, h('div', { class: 'row' }, h('div', { style: 'flex:1' }, name),
       h('button', { type: 'button', class: 'primary', onclick: (e) => withBusy(e.target, async () => { const r = await api('POST', '/api/keys', { name: name.value }); await refreshSettings(); exportForm(r.key); }) }, 'Créer une clé'),
       h('button', { type: 'button', onclick: importForm }, 'Importer une clé'))),

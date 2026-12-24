@@ -530,7 +530,13 @@ impl Runner {
                 TaskKind::Backup => {
                     ensure!(!job.draft, "\"{}\" is still being prepared: complete it and start it first", job.name);
                     let repo = self.store.repo(&job, true)?;
-                    let opts = BackupOptions { job: job.name.clone(), compression: job.compression, excludes: job.excludes.clone(), ..Default::default() };
+                    let opts = BackupOptions {
+                        job: job.name.clone(),
+                        compression: job.compression,
+                        excludes: job.excludes.clone(),
+                        never: Some(self.store.keys_dir()),
+                        ..Default::default()
+                    };
                     let s = backup(&repo, std::path::Path::new(&job.source), &opts, mon)?;
                     rec.snapshot = Some(s.name.clone());
                     rec.message = format!(

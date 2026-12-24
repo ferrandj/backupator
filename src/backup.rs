@@ -39,6 +39,8 @@ pub struct BackupOptions {
     pub compression: i32,
     /// Glob patterns (relative to the source folder) of what not to save, e.g. `**/*.tmp`, `@eaDir`, `cache/**`.
     pub excludes: Vec<String>,
+    /// A folder that is never saved, recognised whatever the path it is reached by (the app's own keys).
+    pub never: Option<PathBuf>,
     pub upload_threads: usize,
     pub pack_size: usize,
     /// Write an index object every that many packs (bounds what is lost if the local cache also disappears).
@@ -47,7 +49,7 @@ pub struct BackupOptions {
 
 impl Default for BackupOptions {
     fn default() -> Self {
-        Self { job: "default".into(), compression: 6, excludes: vec![], upload_threads: 3, pack_size: PACK_TARGET, index_every: 128 }
+        Self { job: "default".into(), compression: 6, excludes: vec![], never: None, upload_threads: 3, pack_size: PACK_TARGET, index_every: 128 }
     }
 }
 
@@ -71,7 +73,14 @@ fn build_excludes(patterns: &[String]) -> Result<globset::GlobSet> {
 }
 
 /// Every file, folder and link below `root`, sorted, without following links. Unreadable folders become warnings.
-fn scan(root: &Path, excludes: &globset::GlobSet, warnings: &mut Vec<String>, skipped: &mut u64, mon: &Monitor) -> Result<Vec<Item>> {
+fn scan(
+    root: &Path,
+    excludes: &globset::GlobSet,
+    never: Option<(u64, u64)>,
+    warnings: &mut Vec<String>,
+    skipped: &mut u64,
+    mon: &Monitor,
+) -> Result<Vec<Item>> {
     let mut out = Vec::new();
     let mut stack: Vec<(PathBuf, Vec<u8>)> = vec![(root.to_path_buf(), Vec::new())];
     while let Some((dir, rel)) = stack.pop() {
@@ -111,6 +120,10 @@ fn scan(root: &Path, excludes: &globset::GlobSet, warnings: &mut Vec<String>, sk
                 }
             };
             let ft = meta.file_type();
+            if ft.is_dir() && never == Some((meta.dev(), meta.ino())) {
+                crate::log::info(&format!("{} holds Backupator's own keys: not saved", abs.display()));
+                continue;
+            }
             if ft.is_dir() {
                 subdirs.push((abs.clone(), r.clone()));
             } else if !ft.is_file() && !ft.is_symlink() {
@@ -403,11 +416,18 @@ pub fn backup(repo: &Repo, source: &Path, opts: &BackupOptions, mon: &Monitor) -
         bail!("{} is not a folder", source.display());
     }
     let excludes = build_excludes(&opts.excludes)?;
+    let never = match &opts.never {
+        Some(p) => Some(fs::metadata(p).map(|m| (m.dev(), m.ino())).with_context(|| format!("cannot read {}", p.display()))?),
+        None => None,
+    };
+    if never == Some((meta.dev(), meta.ino())) {
+        bail!("{} holds Backupator's own keys: it cannot be backed up", source.display());
+    }
     let mut warnings = Vec::new();
     let mut stats = SnapshotStats::default();
 
     mon.update(|p| p.phase = "scan".into());
-    let items = scan(source, &excludes, &mut warnings, &mut stats.skipped, mon)?;
+    let items = scan(source, &excludes, never, &mut warnings, &mut stats.skipped, mon)?;
     let total_bytes: u64 = items.iter().filter(|i| i.meta.is_file()).map(|i| i.meta.len()).sum();
     let total_files = items.iter().filter(|i| i.meta.is_file()).count() as u64;
     mon.update(|p| {

@@ -3,6 +3,7 @@
 //! ```text
 //! settings.json     provider accounts (tokens), backup jobs, key names    (0600)
 //! keys/<id>.key     key files                                             (0600)
+//! key-password      Argon2id hash of the password asked before a key is downloaded (0600); delete it to reset it
 //! history.json      the last runs and their results
 //! schedule.json     when each schedule was last looked at (catch-up after downtime)
 //! vapid.key         the key that signs notifications sent to phones (Web Push)    (0600)
@@ -21,7 +22,7 @@ use crate::repo::Repo;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -219,6 +220,7 @@ pub struct PushDevice {
 pub struct Store {
     pub dir: PathBuf,
     settings: Mutex<Settings>,
+    password_attempt: Mutex<()>,
 }
 
 pub fn constant_eq(a: &[u8], b: &[u8]) -> bool {
@@ -251,7 +253,7 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
             Err(e) => return Err(e.into()),
         };
-        Ok(Self { dir: dir.to_path_buf(), settings: Mutex::new(settings) })
+        Ok(Self { dir: dir.to_path_buf(), settings: Mutex::new(settings), password_attempt: Mutex::new(()) })
     }
 
     pub fn get(&self) -> Settings {
@@ -284,6 +286,57 @@ impl Store {
     }
 
     // ----- keys
+
+    fn key_password_path(&self) -> PathBuf {
+        self.dir.join("key-password")
+    }
+
+    /// Has the password that protects the download of the keys been chosen?
+    pub fn has_key_password(&self) -> bool {
+        // anything but "certainly absent" counts as set: a read error must never open the door
+        !matches!(fs::symlink_metadata(self.key_password_path()), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    }
+
+    /// Fails unless `password` is the download password. One attempt at a time, slowed down after a wrong one.
+    pub fn check_key_password(&self, password: &str) -> Result<()> {
+        let _one = self.password_attempt.try_lock().map_err(|_| anyhow!("another password is being checked, try again"))?;
+        self.verify_key_password(password)
+    }
+
+    fn verify_key_password(&self, password: &str) -> Result<()> {
+        ensure!(self.has_key_password(), "choose a download password first");
+        let stored = fs::read_to_string(self.key_password_path()).context("cannot read the download password")?;
+        if !keyfile::verify_password(password, &stored)? {
+            crate::log::warn("wrong password for the download of a key");
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            bail!("wrong download password");
+        }
+        Ok(())
+    }
+
+    /// Choose the download password, or change it (`current` is then required).
+    pub fn set_key_password(&self, current: &str, new: &str) -> Result<()> {
+        ensure!(new.chars().count() >= 10, "the download password must have at least 10 characters");
+        let _one = self.password_attempt.try_lock().map_err(|_| anyhow!("another password is being checked, try again"))?;
+        if self.has_key_password() {
+            self.verify_key_password(current)?;
+        }
+        write_private(&self.key_password_path(), keyfile::hash_password(new, keyfile::DEFAULT_KDF)?.as_bytes())
+    }
+
+    /// The folder of the keys: never part of a backup (restoring it elsewhere would get around the download password).
+    pub fn keys_dir(&self) -> PathBuf {
+        self.dir.join("keys")
+    }
+
+    /// Is `path` this app's data folder or something in it, even through another mount of the same folder?
+    pub fn is_own_data(&self, path: &Path) -> bool {
+        let id = |p: &Path| fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+        let own = id(&self.dir);
+        // resolves links and ".."; the last parts may not exist yet
+        let known = path.ancestors().find_map(|p| fs::canonicalize(p).ok());
+        own.is_some() && known.is_some_and(|k| k.ancestors().any(|p| id(p) == own))
+    }
 
     fn key_path(&self, id: &str) -> Result<PathBuf> {
         ensure!(!id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()), "invalid key id");

@@ -178,7 +178,8 @@ queue: run_backup / restore / check_backup only queue a task; follow it with get
 with get_history. Restores go to a folder of the container (usually under /restore); an interrupted restore is resumed by starting \
 the same restore again. A failed backup is tried again by itself later (get_status lists it under pending), and a backup \
 interrupted by a stop of the app continues by itself when it starts again; run_backup also continues an interrupted backup where it \
-stopped. Never delete a key that may still be needed: without it the backups made with it cannot be read. \
+stopped. Never delete a key that may still be needed: without it the backups made with it cannot be read. Keys cannot be \
+exported here: the user downloads them from the web page, with their download password. \
 Schedules are cron expressions (minute hour day month weekday) in the container's time zone.";
 
 // ------------------------------------------------------------------------------------------------ tools
@@ -383,7 +384,7 @@ the next run (run_backup or the schedule) still continues where the backup stopp
         tool(
             "create_key",
             "Create a key",
-            "Create a new encryption key. Export it afterwards and keep it off the NAS.",
+            "Create a new encryption key. The user must then download it from the Keys tab of the web page (it asks for their download password) and keep it off the NAS: keys cannot be exported here.",
             obj(json!({"name": s("name of the key")}), &[]),
             false,
             false,
@@ -396,14 +397,6 @@ the next run (run_backup or the schedule) still continues where the backup stopp
                 json!({"text": s("the whole key file, BEGIN … END included"), "passphrase": s("its passphrase, if it is protected"), "name": s("name")}),
                 &["text"],
             ),
-            false,
-            false,
-        ),
-        tool(
-            "export_key",
-            "Export a key",
-            "Return the key file (text). Anyone with it and access to the destination can read the backups: handle it carefully.",
-            obj(json!({"key_id": s("id of the key"), "passphrase": s("optional passphrase to protect the exported file")}), &["key_id"]),
             false,
             false,
         ),
@@ -644,10 +637,6 @@ async fn call_tool(m: &Mcp, name: &str, a: &Value) -> Result<Value, String> {
         }
         "create_key" => api(m, M::POST, "/api/keys", Some(json!({"name": a.get("name").and_then(Value::as_str).unwrap_or("")}))).await,
         "import_key" => api(m, M::POST, "/api/keys/import", Some(a.clone())).await,
-        "export_key" => {
-            let body = json!({"passphrase": a.get("passphrase").and_then(Value::as_str).unwrap_or("")});
-            api(m, M::POST, &format!("/api/keys/{}/export", enc(arg_str(a, "key_id")?)), Some(body)).await
-        }
         "delete_key" => api(m, M::DELETE, &format!("/api/keys/{}", enc(arg_str(a, "key_id")?)), None).await,
         "add_pcloud_account" => api(m, M::POST, "/api/accounts/pcloud", Some(a.clone())).await,
         "confirm_pcloud_code" => api(m, M::POST, "/api/accounts/pcloud/tfa", Some(a.clone())).await,

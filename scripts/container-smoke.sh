@@ -51,7 +51,8 @@ docker exec "$NAME" backupator --version | grep -q backupator || fail "CLI not a
 
 echo "== key, job and a first backup through the API"
 KEY=$(api -X POST "http://127.0.0.1:$PORT/api/keys" -d '{"name":"smoke"}' | json 'd["key"]["id"]')
-api -X POST "http://127.0.0.1:$PORT/api/keys/$KEY/export" -d '{}' | json 'd["text"]' > "$WORK/key.txt"
+api -X POST "http://127.0.0.1:$PORT/api/key-password" -d '{"new":"smoke-download"}' >/dev/null
+api -X POST "http://127.0.0.1:$PORT/api/keys/$KEY/export" -d '{"password":"smoke-download"}' | json 'd["text"]' > "$WORK/key.txt"
 grep -q "BEGIN BACKUPATOR KEY" "$WORK/key.txt" || fail "key export"
 JOB=$(api -X POST "http://127.0.0.1:$PORT/api/jobs" -d "{\"name\":\"photos\",\"source\":\"/sources/photos\",\"key_id\":\"$KEY\",\"schedule\":\"30 2 * * *\",\"destination\":{\"type\":\"local\",\"path\":\"/backups/photos\"}}" | json 'd["job"]["id"]')
 api -X POST "http://127.0.0.1:$PORT/api/jobs/$JOB/run" >/dev/null

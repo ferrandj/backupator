@@ -18,7 +18,7 @@ use std::sync::atomic::Ordering;
 
 fn opts(job: &str) -> BackupOptions {
     // small packs: many objects, so that interruptions can happen at many different places
-    BackupOptions { job: job.into(), compression: 3, excludes: vec![], upload_threads: 2, pack_size: 400_000, index_every: 4 }
+    BackupOptions { job: job.into(), compression: 3, excludes: vec![], never: None, upload_threads: 2, pack_size: 400_000, index_every: 4 }
 }
 
 fn ropts() -> RestoreOptions {

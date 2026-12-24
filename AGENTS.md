@@ -114,6 +114,7 @@ Change the Dockerfile, the entrypoint or anything about `/data` → run the cont
   `settings.json` and never open `/api`. The web password and the browser header never open `/mcp`.
 - Tools call the `/api` routes in-process (`api_routes()` in `server.rs`), so the web app and MCP behave the same.
   **Every new API feature gets an MCP tool** in `tools()` + `call_tool()`, with honest `readOnlyHint`/`destructiveHint`, and
+  (only exception: exporting a key and the download password are routed outside `api_routes()`, for humans only; keep them there)
   is exercised in `tests/mcp.rs` (`complete_management_through_mcp_only` must keep managing everything through MCP alone).
 - Claude's connectors send static headers only from an allowlist (`authorization`, `x-api-key`, `x-auth-token`): do not
   move the token elsewhere. Keep `Origin` checking (DNS rebinding) and the `MCP-Protocol-Version` check.

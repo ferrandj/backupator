@@ -151,8 +151,10 @@ fn complete_management_through_mcp_only() {
     let dest = t.path().join("dest");
 
     let key = app.ok(&tok, "create_key", json!({"name": "Maison"}))["key"]["id"].as_str().unwrap().to_string();
-    let exported = app.ok(&tok, "export_key", json!({"key_id": key}));
-    assert!(exported["text"].as_str().unwrap().contains("BEGIN BACKUPATOR KEY"));
+    // a key never leaves through MCP
+    let r = app.rpc(&tok, "tools/call", json!({"name": "export_key", "arguments": {"key_id": key, "password": ""}}));
+    assert!(r["error"].is_object() && !r.to_string().contains("BEGIN BACKUPATOR"), "{r}");
+    assert!(!app.rpc(&tok, "tools/list", json!({})).to_string().contains("export_key"));
     let tested = app.ok(&tok, "test_destination", json!({"destination": {"type": "local", "path": dest}}));
     assert_eq!(tested["ok"], true);
     let folders = app.ok(&tok, "browse_folders", json!({"path": t.path()}));

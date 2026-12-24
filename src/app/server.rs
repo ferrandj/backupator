@@ -120,7 +120,6 @@ fn api_routes() -> Router<Arc<AppState>> {
         .route("/api/accounts/{id}", delete(delete_account))
         .route("/api/keys", post(generate_key))
         .route("/api/keys/import", post(import_key))
-        .route("/api/keys/{id}/export", post(export_key))
         .route("/api/keys/{id}", delete(delete_key))
         .route("/api/jobs", post(create_job))
         .route("/api/jobs/{id}", put(update_job).delete(delete_job))
@@ -159,6 +158,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/icon-maskable-512.png", get(|| async { png(ICON_MASKABLE) }))
         .route("/badge.png", get(|| async { png(BADGE) }))
         .merge(api_routes())
+        // only for the web page, never reachable by the MCP tools: a key leaves the NAS only by a human's hand
+        .route("/api/keys/{id}/export", post(export_key))
+        .route("/api/key-password", post(set_key_password))
         .layer(middleware::from_fn_with_state(state.clone(), guard))
         .route("/healthz", get(|| async { "ok" }))
         .with_state(state)
@@ -252,6 +254,7 @@ async fn settings(State(st): S) -> ApiResult {
     Ok(Json(json!({
         "accounts": s.accounts.iter().map(account_view).collect::<Vec<_>>(),
         "keys": s.keys,
+        "key_password_set": st.store.has_key_password(),
         "jobs": jobs,
         "mcp_tokens": s.mcp_tokens.iter().map(|t| json!({"id": t.id, "name": t.name, "created": t.created})).collect::<Vec<_>>(),
         "push": {
@@ -649,7 +652,24 @@ async fn import_key(State(st): S, Json(b): Json<ImportBody>) -> ApiResult {
 }
 
 #[derive(Deserialize)]
+struct KeyPasswordBody {
+    #[serde(default)]
+    current: String,
+    new: String,
+}
+
+async fn set_key_password(State(st): S, Json(b): Json<KeyPasswordBody>) -> ApiResult {
+    let store = st.store.clone();
+    blocking(move || store.set_key_password(&b.current, &b.new)).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
 struct ExportBody {
+    /// The download password (asked every time).
+    #[serde(default)]
+    password: String,
+    /// Optional: protects the downloaded file itself.
     #[serde(default)]
     passphrase: String,
 }
@@ -657,6 +677,7 @@ struct ExportBody {
 async fn export_key(State(st): S, AxPath(id): AxPath<String>, Json(b): Json<ExportBody>) -> ApiResult {
     let store = st.store.clone();
     let v = blocking(move || {
+        store.check_key_password(&b.password)?;
         let k = store.load_key(&id)?;
         let name = store.get().keys.iter().find(|m| m.id == id).map(|m| m.name.clone()).unwrap_or_default();
         let text = if b.passphrase.is_empty() {
@@ -836,6 +857,9 @@ async fn restore_job(State(st): S, AxPath(id): AxPath<String>, Json(b): Json<Res
     let target = b.target.trim().to_string();
     if !Path::new(&target).is_absolute() {
         return Err(anyhow!("the restore folder must be an absolute path (e.g. /restore/photos)").into());
+    }
+    if st.store.is_own_data(Path::new(&target)) {
+        return Err(anyhow!("this folder holds Backupator's own settings and keys: restore somewhere else").into());
     }
     let job = st.store.job(&id)?;
     if Path::new(&target) == Path::new(&job.source) && !b.overwrite {

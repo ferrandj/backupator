@@ -110,12 +110,14 @@ fn keys_generate_export_import() {
     let k = app.ok("POST", "/api/keys", Some(json!({"name": "Maison"})))["key"].clone();
     let id = k["id"].as_str().unwrap().to_string();
     assert_eq!(k["exported"], false);
-    let plain = app.ok("POST", &format!("/api/keys/{id}/export"), Some(json!({})));
+    app.ok("POST", "/api/key-password", Some(json!({"new": "0123456789"})));
+    let plain = app.ok("POST", &format!("/api/keys/{id}/export"), Some(json!({"password": "0123456789"})));
     let text = plain["text"].as_str().unwrap().to_string();
     assert!(text.contains("BEGIN BACKUPATOR KEY"));
     assert!(plain["filename"].as_str().unwrap().ends_with(".txt"));
     assert_eq!(app.ok("GET", "/api/settings", None)["keys"][0]["exported"], true);
-    let prot = app.ok("POST", &format!("/api/keys/{id}/export"), Some(json!({"passphrase": "pw"})))["text"].as_str().unwrap().to_string();
+    let prot =
+        app.ok("POST", &format!("/api/keys/{id}/export"), Some(json!({"password": "0123456789", "passphrase": "pw"})))["text"].as_str().unwrap().to_string();
     assert!(prot.contains("ENCRYPTED"));
 
     // another NAS imports both forms
@@ -131,6 +133,79 @@ fn keys_generate_export_import() {
     assert!(other.err("POST", "/api/keys/import", Some(json!({"text": "garbage"}))).contains("not a Backupator key"));
     app.ok("DELETE", &format!("/api/keys/{id}"), None);
     assert!(app.store.get().keys.is_empty());
+}
+
+#[test]
+fn a_key_is_only_downloaded_with_the_password() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    let data = t.path().join("data");
+    let app = start(&data, None);
+    let id = app.ok("POST", "/api/keys", Some(json!({"name": "k"})))["key"]["id"].as_str().unwrap().to_string();
+    let export = format!("/api/keys/{id}/export");
+    let set = "/api/key-password";
+    // none chosen yet: refused, and nothing is marked as downloaded
+    assert_eq!(app.ok("GET", "/api/settings", None)["key_password_set"], false);
+    assert!(app.err("POST", &export, Some(json!({"password": ""}))).contains("choose a download password"));
+    assert!(app.err("POST", set, Some(json!({"new": "short"}))).contains("at least 10"));
+    app.ok("POST", set, Some(json!({"new": "first password"})));
+    assert!(app.err("POST", &export, Some(json!({}))).contains("wrong download password"));
+    assert!(app.err("POST", &export, Some(json!({"password": "First password"}))).contains("wrong download password"));
+    assert_eq!(app.ok("GET", "/api/settings", None)["keys"][0]["exported"], false);
+    // changing it needs the current one
+    assert!(app.err("POST", set, Some(json!({"new": "second password"}))).contains("wrong download password"));
+    assert!(app.err("POST", set, Some(json!({"current": "nope", "new": "second password"}))).contains("wrong download password"));
+    app.ok("POST", set, Some(json!({"current": "first password", "new": "second password"})));
+    assert!(app.err("POST", &export, Some(json!({"password": "first password"}))).contains("wrong download password"));
+    assert!(app.ok("POST", &export, Some(json!({"password": "second password"})))["text"].as_str().unwrap().contains("BEGIN BACKUPATOR KEY"));
+    // only a private hash is kept, and it is never shown
+    let f = data.join("key-password");
+    assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
+    let hash = std::fs::read_to_string(&f).unwrap();
+    assert!(hash.starts_with("argon2id$") && !hash.contains("second"));
+    assert!(!app.ok("GET", "/api/settings", None).to_string().contains("argon2id"));
+    // a damaged file locks, it does not open; deleting it is the documented reset
+    std::fs::write(&f, b"").unwrap();
+    app.err("POST", &export, Some(json!({"password": ""})));
+    app.err("POST", set, Some(json!({"new": "third password"})));
+    std::fs::remove_file(&f).unwrap();
+    app.ok("POST", set, Some(json!({"new": "third password"})));
+}
+
+/// Backing up the folder that holds the app's data, then restoring it elsewhere, must not hand out the keys.
+#[test]
+fn keys_do_not_leak_through_a_backup_of_the_data_folder() {
+    let t = tempfile::tempdir().unwrap();
+    let docker = t.path().join("docker");
+    let data = docker.join("data");
+    let app = start(&data, None);
+    write(&docker, "other/file.txt", b"saved");
+    write(&docker, "other/keys/mine.txt", b"another folder called keys is saved");
+    let link = t.path().join("link");
+    std::os::unix::fs::symlink(&docker, &link).unwrap();
+    let key = app.ok("POST", "/api/keys", Some(json!({"name": "k"})))["key"]["id"].as_str().unwrap().to_string();
+    let job = |name: &str, source: &std::path::Path| json!({"name": name, "source": source, "key_id": key, "destination": {"type": "local", "path": t.path().join("dest").join(name)}});
+    // reached by another path, as with a second mount of the same folder
+    let id = app.ok("POST", "/api/jobs", Some(job("docker", &link)))["job"]["id"].as_str().unwrap().to_string();
+    app.ok("POST", &format!("/api/jobs/{id}/run"), None);
+    assert_eq!(app.last_run()["status"], "success");
+    let target = t.path().join("restored");
+    app.ok("POST", &format!("/api/jobs/{id}/restore"), Some(json!({"snapshot": "latest", "target": target})));
+    assert_eq!(app.last_run()["status"], "success");
+    assert!(target.join("other/file.txt").exists() && target.join("other/keys/mine.txt").exists() && target.join("data").exists());
+    assert!(!target.join("data/keys").exists(), "the keys are not in the backup");
+
+    let id = app.ok("POST", "/api/jobs", Some(job("keys", &link.join("data/keys"))))["job"]["id"].as_str().unwrap().to_string();
+    app.ok("POST", &format!("/api/jobs/{id}/run"), None);
+    let r = app.last_run();
+    assert_ne!(r["status"], "success");
+    assert!(r["message"].as_str().unwrap().contains("own keys"), "{r}");
+
+    // nor can a restore replace the app's own files (its password, its settings)
+    for target in [data.clone(), link.join("data"), link.join("data/new/sub"), docker.join("other/../data")] {
+        let e = app.err("POST", &format!("/api/jobs/{id}/restore"), Some(json!({"snapshot": "latest", "target": target, "overwrite": true})));
+        assert!(e.contains("own settings"), "{target:?}: {e}");
+    }
 }
 
 #[test]

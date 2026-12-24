@@ -538,10 +538,19 @@ test.describe('Backupator UI', () => {
     await page.fill('input[placeholder^="Nom de la nouvelle clé"]', 'NAS maison');
     await page.click('text=Créer une clé');
     await expect(page.locator('dialog[open]')).toBeVisible();
+    // the download password is chosen on the first download
+    await page.fill('#dl-password', 'mot de passe 1');
+    await page.fill('#dl-password2', 'mot de passe 1');
     const [dl] = await Promise.all([page.waitForEvent('download'), page.click('dialog button.primary')]);
     const keyText = fs.readFileSync(await dl.path(), 'utf8');
     expect(keyText).toContain('BEGIN BACKUPATOR KEY');
     await expect(page.locator('#tab-keys').getByText('copie téléchargée')).toBeVisible();
+    // then asked every time
+    await page.locator('#tab-keys').getByRole('button', { name: 'Télécharger' }).click();
+    await expect(page.locator('#dl-password2')).toHaveCount(0);
+    await page.fill('#dl-password', 'mot de passe 1');
+    const [again] = await Promise.all([page.waitForEvent('download'), page.click('dialog button.primary')]);
+    expect(fs.readFileSync(await again.path(), 'utf8')).toBe(keyText);
 
     // a job to a local folder
     await page.click('#tabs button[data-tab=jobs]');
@@ -607,7 +616,8 @@ test.describe('Backupator UI', () => {
     const src = makeSource(first.dir);
     const h = { 'X-Backupator': '1', 'Content-Type': 'application/json' };
     const key = (await (await fetch(`${first.base}/api/keys`, { method: 'POST', headers: h, body: '{"name":"k"}' })).json()).key;
-    const text = (await (await fetch(`${first.base}/api/keys/${key.id}/export`, { method: 'POST', headers: h, body: '{"passphrase":"phrase secrète"}' })).json()).text;
+    await fetch(`${first.base}/api/key-password`, { method: 'POST', headers: h, body: '{"new":"mot de passe 1"}' });
+    const text = (await (await fetch(`${first.base}/api/keys/${key.id}/export`, { method: 'POST', headers: h, body: '{"password":"mot de passe 1","passphrase":"phrase secrète"}' })).json()).text;
     const dest = path.join(first.dir, 'dest');
     const job = (await (await fetch(`${first.base}/api/jobs`, { method: 'POST', headers: h, body: JSON.stringify({ name: 'Photos', source: src, key_id: key.id, destination: { type: 'local', path: dest } }) })).json()).job;
     await fetch(`${first.base}/api/jobs/${job.id}/run`, { method: 'POST', headers: h });
