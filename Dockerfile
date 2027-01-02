@@ -18,7 +18,7 @@ RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/regis
 FROM rclone/rclone:1.76.1@sha256:62dae32d3bf7a5d665b6bdb184ae8a154f94a4ef3481de0172d9f25768166134 AS rclone
 
 # ---- 3. runtime: the binary, rclone, time zones, nothing else ----
-FROM alpine:3.23
+FROM alpine:3.25
 
 ARG APP_VERSION=dev
 ENV DATA_DIR=/data \
